@@ -305,6 +305,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   approve_and_activate_kiosk: 'Aprovação e ativação operacional de quiosque',
   suspend_kiosk: 'Suspensão operacional de quiosque',
   reactivate_kiosk: 'Reativação operacional de quiosque',
+  recover_kiosk_access: 'Recuperação de acesso de quiosque (novas credenciais)',
   kiosk_soft_delete: 'Exclusão lógica de quiosque',
   suspend_kiosk_delinquency: 'Suspensão seletiva por inadimplência',
   kiosk_suspended_delinquency: 'Quiosque suspenso por inadimplência',
@@ -460,6 +461,25 @@ export const AppPraiaPayAdmin: React.FC<AppPraiaPayAdminProps> = ({ onKiosksUpda
   const [kioskActionReason, setKioskActionReason] = useState<string>('');
   const [isSubmittingKioskAction, setIsSubmittingKioskAction] = useState<boolean>(false);
   const [kioskActionError, setKioskActionError] = useState<string | null>(null);
+
+  // Estados de recuperação de acesso do proprietário do quiosque (exclusivo superadmin)
+  const [recoverTargetKiosk, setRecoverTargetKiosk] = useState<KioskProfile | null>(null);
+  const [recoverUsername, setRecoverUsername] = useState<string>('');
+  const [recoverOwnerName, setRecoverOwnerName] = useState<string>('');
+  const [recoverPassword, setRecoverPassword] = useState<string>('');
+  const [recoverConfirmPassword, setRecoverConfirmPassword] = useState<string>('');
+  const [recoverJustification, setRecoverJustification] = useState<string>('');
+  const [showRecoverPassword, setShowRecoverPassword] = useState<boolean>(false);
+  const [isSubmittingRecover, setIsSubmittingRecover] = useState<boolean>(false);
+  const [recoverError, setRecoverError] = useState<string | null>(null);
+  const [recoverResultModal, setRecoverResultModal] = useState<{
+    kiosk: { id: string; code: string; name: string; status: string };
+    username: string;
+    ownerName: string;
+    generatedPassword?: string;
+    revokedOwnerAccountsCount: number;
+    revokedOwnerUsernames: string[];
+  } | null>(null);
 
   // ==========================================================================
   // 4. ESTADOS DE AUDITORIA E REVOGAÇÃO DE SESSÕES
@@ -1474,6 +1494,106 @@ export const AppPraiaPayAdmin: React.FC<AppPraiaPayAdminProps> = ({ onKiosksUpda
       }
     } finally {
       setIsSubmittingKioskAction(false);
+    }
+  };
+
+  const handleOpenRecoverModal = (kiosk: KioskProfile) => {
+    setRecoverError(null);
+    setRecoverUsername('');
+    setRecoverOwnerName(kiosk.managerName || '');
+    setRecoverPassword('');
+    setRecoverConfirmPassword('');
+    setRecoverJustification('');
+    setShowRecoverPassword(false);
+    setRecoverTargetKiosk(kiosk);
+  };
+
+  const handleCloseRecoverModal = () => {
+    setRecoverTargetKiosk(null);
+    setRecoverUsername('');
+    setRecoverOwnerName('');
+    setRecoverPassword('');
+    setRecoverConfirmPassword('');
+    setRecoverJustification('');
+    setShowRecoverPassword(false);
+    setRecoverError(null);
+  };
+
+  const handleSubmitRecoverKioskAccess = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!recoverTargetKiosk || !adminUser) return;
+    setRecoverError(null);
+
+    const justification = recoverJustification.trim();
+    if (justification.length < 3) {
+      setRecoverError('Informe uma justificativa administrativa válida (mínimo 3 caracteres).');
+      return;
+    }
+
+    const customUsername = recoverUsername.trim().toLowerCase();
+    if (customUsername && !/^[a-z0-9._-]{3,50}$/.test(customUsername)) {
+      setRecoverError(
+        'O usuário deve ter entre 3 e 50 caracteres e conter apenas letras minúsculas, números, ponto, hífen ou sublinhado.'
+      );
+      return;
+    }
+
+    const customPassword = recoverPassword;
+    if (customPassword.length > 0) {
+      const hasMin = customPassword.length >= 10;
+      const hasUpper = /[A-Z]/.test(customPassword);
+      const hasLower = /[a-z]/.test(customPassword);
+      const hasDigit = /[0-9]/.test(customPassword);
+      const hasSpecial = /[^A-Za-z0-9]/.test(customPassword);
+      if (!hasMin || !hasUpper || !hasLower || !hasDigit || !hasSpecial) {
+        setRecoverError(
+          'A nova senha deve ter no mínimo 10 caracteres, incluindo letra maiúscula, minúscula, número e caractere especial.'
+        );
+        return;
+      }
+      if (customPassword !== recoverConfirmPassword) {
+        setRecoverError('A confirmação da nova senha não confere.');
+        return;
+      }
+    }
+
+    setIsSubmittingRecover(true);
+    try {
+      const res = await adminApiClient.recoverKioskAccess(recoverTargetKiosk.id, {
+        username: customUsername || undefined,
+        password: customPassword.length > 0 ? customPassword : undefined,
+        name: recoverOwnerName.trim() || undefined,
+        justification,
+      });
+
+      if (!res.success || !res.data) {
+        setRecoverError(res.errorMessage || 'Não foi possível recuperar o acesso do quiosque.');
+        return;
+      }
+
+      const targetName = recoverTargetKiosk.name;
+      // Limpa imediatamente as senhas da memória do formulário
+      handleCloseRecoverModal();
+
+      setRecoverResultModal({
+        kiosk: res.data.kiosk,
+        username: res.data.operator.username,
+        ownerName: res.data.operator.name,
+        generatedPassword: res.data.generatedPassword,
+        revokedOwnerAccountsCount: res.data.revokedOwnerAccountsCount,
+        revokedOwnerUsernames: res.data.revokedOwnerUsernames || [],
+      });
+
+      setGlobalFeedback({
+        type: 'success',
+        message:
+          res.data.message ||
+          `Acesso do quiosque "${targetName}" recuperado com sucesso.`,
+      });
+      await loadPlatformData(adminUser);
+      if (onKiosksUpdated) onKiosksUpdated();
+    } finally {
+      setIsSubmittingRecover(false);
     }
   };
 
@@ -3561,6 +3681,17 @@ export const AppPraiaPayAdmin: React.FC<AppPraiaPayAdminProps> = ({ onKiosksUpda
                                       </button>
                                     )}
 
+                                    <button
+                                      type="button"
+                                      data-testid={`btn-recover-kiosk-${kiosk.id}`}
+                                      onClick={() => handleOpenRecoverModal(kiosk)}
+                                      className="min-h-[44px] px-3.5 py-2 rounded-lg bg-sky-100 hover:bg-sky-200 border-2 border-sky-500 text-sky-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                                      title="Gerar novo usuário e senha de proprietário (revoga acessos anteriores)"
+                                    >
+                                      <KeyRound className="w-4 h-4" />
+                                      <span>Recuperar Acesso</span>
+                                    </button>
+
                                     {!isProtectedOfficial && (
                                       <button
                                         type="button"
@@ -5024,6 +5155,331 @@ export const AppPraiaPayAdmin: React.FC<AppPraiaPayAdminProps> = ({ onKiosksUpda
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* MODAL DE RECUPERAÇÃO DE ACESSO DO QUIOSQUE (NOVO USUÁRIO E SENHA)     */}
+      {/* ===================================================================== */}
+      {recoverTargetKiosk && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div
+            className="w-full max-w-lg max-h-[90vh] flex flex-col bg-white border-2 border-slate-300 rounded-2xl p-6 shadow-2xl space-y-4 my-4 overflow-y-auto text-slate-950"
+            data-testid="recover-kiosk-access-modal"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-xs font-mono tabular-nums font-bold text-sky-800">
+                  Quiosque: {recoverTargetKiosk.code}
+                </p>
+                <h3 className="text-lg font-black text-slate-950 mt-0.5 break-words flex items-center gap-2">
+                  <KeyRound className="w-5 h-5 text-sky-700 shrink-0" />
+                  <span>Recuperar Acesso — &quot;{recoverTargetKiosk.name}&quot;</span>
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={handleCloseRecoverModal}
+                className="w-11 h-11 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-900 flex items-center justify-center shrink-0 cursor-pointer"
+                aria-label="Fechar modal de recuperação"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-amber-50 border-2 border-amber-400 text-xs text-amber-950 leading-relaxed flex items-start gap-2.5">
+              <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold">Ação de segurança crítica:</p>
+                <p className="mt-0.5">
+                  Todas as credenciais e sessões ativas anteriores de <strong>proprietário</strong> deste
+                  quiosque serão <strong>revogadas imediatamente</strong>. Pedidos, cardápio, guarda-sóis,
+                  cobranças e status operacional atual ({recoverTargetKiosk.status || 'ativo'}) serão preservados.
+                </p>
+              </div>
+            </div>
+
+            {recoverError && (
+              <div
+                className="p-3.5 rounded-xl bg-rose-50 border-2 border-rose-500 text-sm font-medium text-rose-950"
+                data-testid="recover-kiosk-error"
+              >
+                {recoverError}
+              </div>
+            )}
+
+            <form onSubmit={handleSubmitRecoverKioskAccess} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-800 mb-1.5">
+                    Novo Usuário (Opcional)
+                  </label>
+                  <input
+                    type="text"
+                    autoComplete="off"
+                    data-testid="recover-kiosk-username-input"
+                    value={recoverUsername}
+                    onChange={(e) => setRecoverUsername(e.target.value)}
+                    placeholder="Em branco = gerar automático"
+                    className="w-full min-h-[44px] px-3.5 py-2 text-sm font-mono bg-white border-2 border-slate-300 rounded-xl text-slate-950 placeholder-slate-500 focus:outline-none focus:border-sky-600"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-800 mb-1.5">
+                    Nome do Proprietário (Opcional)
+                  </label>
+                  <input
+                    type="text"
+                    data-testid="recover-kiosk-name-input"
+                    value={recoverOwnerName}
+                    onChange={(e) => setRecoverOwnerName(e.target.value)}
+                    placeholder={recoverTargetKiosk.managerName || 'Proprietário'}
+                    className="w-full min-h-[44px] px-3.5 py-2 text-sm bg-white border-2 border-slate-300 rounded-xl text-slate-950 placeholder-slate-500 focus:outline-none focus:border-sky-600"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-800 mb-1.5">
+                    Nova Senha (Opcional)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showRecoverPassword ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      data-testid="recover-kiosk-password-input"
+                      value={recoverPassword}
+                      onChange={(e) => setRecoverPassword(e.target.value)}
+                      placeholder="Em branco = gerar forte"
+                      className="w-full min-h-[44px] pl-3.5 pr-11 py-2 text-sm bg-white border-2 border-slate-300 rounded-xl text-slate-950 placeholder-slate-500 focus:outline-none focus:border-sky-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowRecoverPassword((prev) => !prev)}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg hover:bg-slate-100 text-slate-700 flex items-center justify-center cursor-pointer"
+                      aria-label={showRecoverPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                    >
+                      {showRecoverPassword ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-800 mb-1.5">
+                    Confirmar Nova Senha
+                  </label>
+                  <input
+                    type={showRecoverPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    data-testid="recover-kiosk-confirm-password-input"
+                    value={recoverConfirmPassword}
+                    onChange={(e) => setRecoverConfirmPassword(e.target.value)}
+                    disabled={!recoverPassword}
+                    placeholder={recoverPassword ? 'Repita a nova senha' : 'Não necessário'}
+                    className="w-full min-h-[44px] px-3.5 py-2 text-sm bg-white border-2 border-slate-300 rounded-xl text-slate-950 placeholder-slate-500 focus:outline-none focus:border-sky-600 disabled:bg-slate-100 disabled:text-slate-500"
+                  />
+                </div>
+              </div>
+
+              {recoverPassword.length > 0 && (
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 grid grid-cols-2 gap-1.5 text-xs">
+                  {[
+                    { ok: recoverPassword.length >= 10, label: 'Mínimo 10 caracteres' },
+                    { ok: /[A-Z]/.test(recoverPassword), label: 'Letra maiúscula' },
+                    { ok: /[a-z]/.test(recoverPassword), label: 'Letra minúscula' },
+                    { ok: /[0-9]/.test(recoverPassword), label: 'Número' },
+                    { ok: /[^A-Za-z0-9]/.test(recoverPassword), label: 'Caractere especial' },
+                    {
+                      ok:
+                        recoverConfirmPassword.length > 0 &&
+                        recoverPassword === recoverConfirmPassword,
+                      label: 'Confirmação idêntica',
+                    },
+                  ].map((rule) => (
+                    <div
+                      key={rule.label}
+                      className={`flex items-center gap-1.5 font-medium ${
+                        rule.ok ? 'text-emerald-800' : 'text-slate-600'
+                      }`}
+                    >
+                      {rule.ok ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                      ) : (
+                        <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      )}
+                      <span>{rule.label}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold text-slate-800 mb-1.5">
+                  Justificativa Administrativa (Obrigatória) *
+                </label>
+                <textarea
+                  rows={3}
+                  required
+                  data-testid="recover-kiosk-justification-input"
+                  value={recoverJustification}
+                  onChange={(e) => setRecoverJustification(e.target.value)}
+                  placeholder="Ex.: Proprietário perdeu acesso após troca de aparelho; identidade validada."
+                  className="w-full min-h-[44px] px-3.5 py-2.5 text-sm bg-white border-2 border-slate-300 rounded-xl text-slate-950 placeholder-slate-500 focus:outline-none focus:border-sky-600"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={handleCloseRecoverModal}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-300 text-sm font-bold text-slate-900 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  data-testid="confirm-recover-kiosk-btn"
+                  disabled={isSubmittingRecover}
+                  className="min-h-[44px] px-5 py-2 rounded-xl bg-sky-700 hover:bg-sky-800 text-sm font-bold text-white cursor-pointer disabled:bg-slate-200 disabled:text-slate-600 disabled:cursor-not-allowed inline-flex items-center gap-1.5"
+                >
+                  <KeyRound className="w-4 h-4" />
+                  <span>{isSubmittingRecover ? 'Recuperando...' : 'Gerar Novo Acesso'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* MODAL DE CREDENCIAIS GERADAS NA RECUPERAÇÃO (EXIBIÇÃO ÚNICA)          */}
+      {/* ===================================================================== */}
+      {recoverResultModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div
+            className="w-full max-w-lg max-h-[90vh] flex flex-col bg-white border-2 border-sky-500 rounded-2xl p-6 shadow-2xl space-y-4 overflow-y-auto text-slate-950"
+            data-testid="recover-kiosk-result-modal"
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-11 h-11 rounded-xl bg-sky-100 border border-sky-300 text-sky-800 flex items-center justify-center shrink-0">
+                <CheckCircle2 className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="text-lg font-black text-slate-950">
+                  Acesso Recuperado com Sucesso
+                </h3>
+                <p className="text-sm text-slate-700 mt-0.5">
+                  Quiosque <strong>{recoverResultModal.kiosk.name}</strong> ({recoverResultModal.kiosk.code})
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-1">
+              <p className="font-bold">
+                {recoverResultModal.revokedOwnerAccountsCount > 0
+                  ? `${recoverResultModal.revokedOwnerAccountsCount} acesso(s) anterior(es) de proprietário foram revogados imediatamente.`
+                  : 'Nenhum acesso ativo anterior de proprietário foi encontrado; nova conta criada.'}
+              </p>
+              {recoverResultModal.revokedOwnerUsernames.length > 0 && (
+                <p className="font-mono text-[11px] text-amber-900">
+                  Revogados: {recoverResultModal.revokedOwnerUsernames.join(', ')}
+                </p>
+              )}
+              <p>
+                O proprietário será obrigado a <strong>definir uma nova senha pessoal</strong> no primeiro login.
+              </p>
+              {recoverResultModal.kiosk.status === 'suspenso' && (
+                <p className="font-bold text-rose-900">
+                  Atenção: o quiosque continua com status SUSPENSO até ser reativado manualmente.
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-3 bg-slate-50 border border-slate-200 rounded-xl p-4">
+              <div>
+                <p className="text-xs font-bold text-slate-600 uppercase tracking-wide">
+                  Novo Usuário de Acesso
+                </p>
+                <div className="flex items-center justify-between gap-2 mt-1">
+                  <code
+                    className="text-base font-mono font-black text-slate-950 break-all"
+                    data-testid="recover-result-username"
+                  >
+                    {recoverResultModal.username}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyText(recoverResultModal.username, 'recover_user')}
+                    className="min-h-[44px] min-w-[44px] rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 flex items-center justify-center shrink-0 cursor-pointer"
+                    title="Copiar usuário"
+                    aria-label="Copiar usuário"
+                  >
+                    {copiedCredentialField === 'recover_user' ? (
+                      <Check className="w-4 h-4 text-emerald-700" />
+                    ) : (
+                      <Copy className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {recoverResultModal.generatedPassword ? (
+                <div className="pt-3 border-t border-slate-200">
+                  <p className="text-xs font-bold text-rose-800 uppercase tracking-wide">
+                    Senha Temporária (Exibição Única)
+                  </p>
+                  <div className="flex items-center justify-between gap-2 mt-1">
+                    <code
+                      className="text-base font-mono font-black text-slate-950 break-all select-all"
+                      data-testid="recover-result-password"
+                    >
+                      {recoverResultModal.generatedPassword}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCopyText(
+                          recoverResultModal.generatedPassword || '',
+                          'recover_pass'
+                        )
+                      }
+                      className="min-h-[44px] min-w-[44px] rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 flex items-center justify-center shrink-0 cursor-pointer"
+                      title="Copiar senha temporária"
+                      aria-label="Copiar senha temporária"
+                    >
+                      {copiedCredentialField === 'recover_pass' ? (
+                        <Check className="w-4 h-4 text-emerald-700" />
+                      ) : (
+                        <Copy className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-700 mt-1.5">
+                    Copie e entregue esta senha por canal seguro ao proprietário. Por segurança, ela não poderá ser consultada novamente após fechar esta janela.
+                  </p>
+                </div>
+              ) : (
+                <div className="pt-3 border-t border-slate-200 text-xs text-slate-700">
+                  A senha personalizada informada foi aplicada com criptografia segura e não é exibida novamente por proteção.
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end pt-2">
+              <button
+                type="button"
+                data-testid="close-recover-result-btn"
+                onClick={() => setRecoverResultModal(null)}
+                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-sky-700 hover:bg-sky-800 text-sm font-bold text-white cursor-pointer"
+              >
+                Concluir e Fechar
+              </button>
+            </div>
           </div>
         </div>
       )}

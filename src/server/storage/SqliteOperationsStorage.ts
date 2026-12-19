@@ -10562,6 +10562,184 @@ export class SqliteOperationsStorage implements IOperationsStorage {
     return updated!;
   }
 
+  public async recoverKioskAccess(params: {
+    kioskId: string;
+    adminId: string;
+    username?: string;
+    password?: string;
+    name?: string;
+    justification: string;
+  }): Promise<{
+    kiosk: { id: string; code: string; name: string; status: string };
+    operator: OperatorRecord;
+    generatedPassword?: string;
+    revokedOwnerAccountsCount: number;
+    revokedOwnerUsernames: string[];
+  }> {
+    const kioskId = (params.kioskId || '').trim();
+    const adminId = (params.adminId || '').trim();
+    const justification = (params.justification || '').trim();
+
+    if (!kioskId) {
+      throw new Error('Identificador do quiosque é obrigatório.');
+    }
+    if (justification.length < 3) {
+      throw new Error('A justificativa administrativa é obrigatória (mínimo 3 caracteres).');
+    }
+
+    const customUsernameRaw = (params.username || '').trim();
+    let requestedUsername: string | null = null;
+    if (customUsernameRaw) {
+      const normalized = customUsernameRaw.toLowerCase();
+      if (!/^[a-z0-9._-]{3,50}$/.test(normalized)) {
+        throw new Error(
+          'O usuário deve ter entre 3 e 50 caracteres e conter apenas letras minúsculas, números, ponto, hífen ou sublinhado.'
+        );
+      }
+      requestedUsername = normalized;
+    }
+
+    const customPassword = typeof params.password === 'string' && params.password.length > 0 ? params.password : null;
+    const wasGenerated = customPassword === null;
+    let effectivePassword: string;
+    if (customPassword !== null) {
+      const strength = SqliteOperationsStorage.validatePasswordStrength(customPassword);
+      if (!strength.valid) {
+        throw new Error(strength.reason || 'A senha informada não atende aos requisitos mínimos de segurança.');
+      }
+      effectivePassword = customPassword;
+    } else {
+      effectivePassword = `Pr@ia#9${crypto.randomBytes(9).toString('base64url')}aA!`;
+    }
+
+    const operatorPassHash = hashPassword(effectivePassword);
+    const admin = await this.getAdminById(adminId);
+    const now = Date.now();
+    const operatorId = `op_${now}_${crypto.randomBytes(4).toString('hex')}`;
+
+    let resultKiosk = { id: '', code: '', name: '', status: '' };
+    let finalUsername = '';
+    let ownerName = '';
+    let revokedOwnerAccountsCount = 0;
+    let revokedOwnerUsernames: string[] = [];
+
+    this.runInTransaction(() => {
+      const existing = this.db
+        .prepare('SELECT id, code, name, status, manager_name FROM kiosks WHERE id = ? AND deleted_at IS NULL')
+        .get(kioskId) as any;
+      if (!existing) {
+        throw new Error(`Quiosque "${kioskId}" não encontrado.`);
+      }
+
+      if (requestedUsername) {
+        const dup = this.db
+          .prepare('SELECT 1 FROM operator_accounts WHERE LOWER(username) = ? LIMIT 1')
+          .get(requestedUsername);
+        if (dup) {
+          throw new Error(`O usuário "${requestedUsername}" já está em uso. Escolha outro usuário.`);
+        }
+        finalUsername = requestedUsername;
+      } else {
+        const cleanCode = String(existing.code || 'kiosk')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/[^a-zA-Z0-9]/g, '')
+          .toLowerCase()
+          .slice(0, 24) || 'kiosk';
+        let candidate = '';
+        for (let attempt = 0; attempt < 10; attempt++) {
+          const suffix = crypto.randomBytes(2).toString('hex');
+          const tryUser = `gestor_${cleanCode}_${suffix}`;
+          const exists = this.db
+            .prepare('SELECT 1 FROM operator_accounts WHERE LOWER(username) = ? LIMIT 1')
+            .get(tryUser);
+          if (!exists) {
+            candidate = tryUser;
+            break;
+          }
+        }
+        if (!candidate) {
+          throw new Error('Não foi possível gerar um nome de usuário único. Tente informar um usuário manualmente.');
+        }
+        finalUsername = candidate;
+      }
+
+      ownerName = (params.name || '').trim().slice(0, 120) || String(existing.manager_name || 'Proprietário');
+
+      const previousOwners = this.db
+        .prepare("SELECT id, username, active FROM operator_accounts WHERE kiosk_id = ? AND role = 'proprietario'")
+        .all(kioskId) as Array<{ id: string; username: string; active: number }>;
+
+      const activeOwners = previousOwners.filter((o) => Number(o.active) === 1);
+      revokedOwnerAccountsCount = activeOwners.length;
+      revokedOwnerUsernames = activeOwners.map((o) => o.username);
+
+      // Revoga todas as contas anteriores de proprietário e invalida sessões ativas (token_version)
+      this.db
+        .prepare(
+          "UPDATE operator_accounts SET active = 0, token_version = token_version + 1, updated_at = ? WHERE kiosk_id = ? AND role = 'proprietario'"
+        )
+        .run(now, kioskId);
+
+      // Insere a nova conta de proprietário com troca obrigatória de senha no primeiro login
+      this.db
+        .prepare(
+          `INSERT INTO operator_accounts (
+            id, kiosk_id, username, password_hash, role, name,
+            active, failed_login_attempts, locked_until,
+            must_change_password, token_version, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, 'proprietario', ?, 1, 0, 0, 1, 1, ?, ?)`
+        )
+        .run(operatorId, kioskId, finalUsername, operatorPassHash, ownerName, now, now);
+
+      resultKiosk = {
+        id: String(existing.id),
+        code: String(existing.code || ''),
+        name: String(existing.name || ''),
+        status: String(existing.status || 'ativo'),
+      };
+
+      // Auditoria administrativa sanitizada (nunca registra senha ou hash)
+      this.recordAdminAuditLog({
+        adminId,
+        adminName: admin?.name || 'Administrador',
+        adminEmail: admin?.email || 'admin@praiapay.local',
+        targetType: 'kiosk',
+        targetId: kioskId,
+        action: 'recover_kiosk_access',
+        previousState: {
+          revokedOwnerCount: revokedOwnerAccountsCount,
+          revokedOwnerIds: activeOwners.map((o) => o.id),
+          revokedOwnerUsernames,
+        },
+        newState: {
+          newOperatorId: operatorId,
+          newOperatorUsername: finalUsername,
+          role: 'proprietario',
+          mustChangePassword: true,
+          kioskStatusPreserved: resultKiosk.status,
+        },
+        justification: justification.slice(0, 500),
+      });
+    });
+
+    return {
+      kiosk: resultKiosk,
+      operator: {
+        id: operatorId,
+        kioskId: resultKiosk.id,
+        username: finalUsername,
+        role: 'proprietario',
+        name: ownerName,
+        mustChangePassword: true,
+        tokenVersion: 1,
+      },
+      generatedPassword: wasGenerated ? effectivePassword : undefined,
+      revokedOwnerAccountsCount,
+      revokedOwnerUsernames,
+    };
+  }
+
   public async recordAdminAuditLog(params: CreateAdminAuditLogParams): Promise<AdminAuditLogRecord> {
     const id = `audit_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const now = Date.now();

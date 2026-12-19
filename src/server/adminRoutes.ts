@@ -1434,6 +1434,109 @@ adminRouter.delete(
   }
 );
 
+/**
+ * POST /api/admin/kiosks/:kioskId/recover-access
+ * Recupera o acesso de qualquer quiosque cadastrado (ativo ou suspenso, não excluído),
+ * revogando credenciais e sessões anteriores de proprietário e criando novo usuário/senha
+ * com troca obrigatória de senha no primeiro login. Restrito a superadmin.
+ */
+adminRouter.post(
+  '/kiosks/:kioskId/recover-access',
+  requirePlatformAdminAuth,
+  requireAdminRole('superadmin'),
+  async (req: Request, res: Response) => {
+    try {
+      const session = (req as any).adminSession as AdminSessionPayload;
+      const kioskId = String(req.params.kioskId || '').trim();
+      if (!kioskId) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Identificador do quiosque inválido.',
+        });
+      }
+
+      if (
+        await enforceAdminRateLimit(
+          res,
+          `rl:admin_recover_kiosk:${session.adminId}`,
+          10,
+          300,
+          'Muitas tentativas de recuperação de acesso em sequência. Aguarde alguns minutos e tente novamente.'
+        )
+      ) {
+        return;
+      }
+
+      const rawJustification = typeof req.body?.justification === 'string' ? req.body.justification.trim() : '';
+      if (rawJustification.length < 3) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Informe uma justificativa administrativa válida (mínimo 3 caracteres).',
+        });
+      }
+
+      const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+      const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+      const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+
+      if (typeof operationsStorage.recoverKioskAccess !== 'function') {
+        return res.status(500).json({
+          success: false,
+          errorMessage: 'Armazenamento não suporta recuperação de acesso de quiosques.',
+        });
+      }
+
+      const result = await operationsStorage.recoverKioskAccess({
+        kioskId,
+        adminId: session.adminId,
+        username: rawUsername || undefined,
+        password: rawPassword.length > 0 ? rawPassword : undefined,
+        name: rawName || undefined,
+        justification: rawJustification,
+      });
+
+      return res.status(200).json({
+        success: true,
+        kiosk: result.kiosk,
+        operator: {
+          id: result.operator.id,
+          kioskId: result.operator.kioskId,
+          username: result.operator.username,
+          role: result.operator.role,
+          name: result.operator.name,
+          mustChangePassword: Boolean(result.operator.mustChangePassword),
+        },
+        ...(result.generatedPassword ? { generatedPassword: result.generatedPassword } : {}),
+        revokedOwnerAccountsCount: result.revokedOwnerAccountsCount,
+        revokedOwnerUsernames: result.revokedOwnerUsernames,
+        message: 'Acesso do quiosque recuperado com sucesso. Credenciais anteriores de proprietário foram revogadas.',
+      });
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.includes('não encontrado')) {
+        return res.status(404).json({
+          success: false,
+          errorMessage: sanitizeErrorMessage(err, 'Quiosque não encontrado.'),
+        });
+      }
+      if (
+        msg.includes('já está em uso') ||
+        err?.code === '23505' ||
+        msg.includes('UNIQUE constraint')
+      ) {
+        return res.status(409).json({
+          success: false,
+          errorMessage: 'O usuário informado já está em uso. Escolha outro usuário.',
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        errorMessage: sanitizeErrorMessage(err, 'Erro ao recuperar acesso do quiosque.'),
+      });
+    }
+  }
+);
+
 // ============================================================================
 // AUDITORIA ADMINISTRATIVA
 // ============================================================================

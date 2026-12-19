@@ -960,6 +960,44 @@ export class AdminApiClient {
     });
   }
 
+  public async recoverKioskAccess(
+    kioskId: string,
+    payload: {
+      username?: string;
+      password?: string;
+      name?: string;
+      justification: string;
+    }
+  ): Promise<
+    AdminApiResult<{
+      kiosk: { id: string; code: string; name: string; status: string };
+      operator: {
+        id: string;
+        kioskId: string;
+        username: string;
+        role: string;
+        name: string;
+        mustChangePassword: boolean;
+      };
+      generatedPassword?: string;
+      revokedOwnerAccountsCount: number;
+      revokedOwnerUsernames: string[];
+      message: string;
+    }>
+  > {
+    const body: Record<string, string> = {
+      justification: payload.justification.trim(),
+    };
+    if (payload.username?.trim()) body.username = payload.username.trim();
+    if (payload.password) body.password = payload.password;
+    if (payload.name?.trim()) body.name = payload.name.trim();
+
+    return this.request(`/kiosks/${encodeURIComponent(kioskId)}/recover-access`, {
+      method: 'POST',
+      body,
+    });
+  }
+
   // ==========================================================================
   // 4. AUDITORIA ADMINISTRATIVA
   // ==========================================================================

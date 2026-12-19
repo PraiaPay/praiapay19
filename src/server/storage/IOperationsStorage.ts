@@ -634,6 +634,28 @@ export interface ReactivateKioskParams {
   justification?: string;
 }
 
+export interface RecoverKioskAccessParams {
+  kioskId: string;
+  adminId: string;
+  username?: string;
+  password?: string;
+  name?: string;
+  justification: string;
+}
+
+export interface RecoverKioskAccessResult {
+  kiosk: {
+    id: string;
+    code: string;
+    name: string;
+    status: string;
+  };
+  operator: OperatorRecord;
+  generatedPassword?: string;
+  revokedOwnerAccountsCount: number;
+  revokedOwnerUsernames: string[];
+}
+
 export interface UpdateKioskProfileParams {
   kioskId: string;
   name: string;
@@ -935,6 +957,7 @@ export interface IOperationsStorage {
   // Controle Operacional e Suspensão de Quiosques
   suspendKiosk?(params: SuspendKioskParams): Promise<KioskProfile>;
   reactivateKiosk?(params: ReactivateKioskParams): Promise<KioskProfile>;
+  recoverKioskAccess?(params: RecoverKioskAccessParams): Promise<RecoverKioskAccessResult>;
 
   // Auditoria Administrativa
   recordAdminAuditLog?(params: CreateAdminAuditLogParams): Promise<AdminAuditLogRecord>;

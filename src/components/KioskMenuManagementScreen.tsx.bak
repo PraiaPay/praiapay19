@@ -1,0 +1,956 @@
+import React, { useState, useRef } from 'react';
+import {
+  Plus,
+  UtensilsCrossed,
+  Image as ImageIcon,
+  Camera,
+  DollarSign,
+  Clock,
+  CheckCircle2,
+  AlertTriangle,
+  Edit2,
+  Trash2,
+  Check,
+  X,
+  Search,
+  Layers,
+  UploadCloud,
+  Package,
+  Sparkles,
+} from 'lucide-react';
+import { KioskProfile, MenuItem, MenuCategory } from '../data/kiosksData';
+import { ResilientImage } from './ResilientImage';
+import { operationsApiClient } from '../services/operationsApiClient';
+
+interface KioskMenuManagementScreenProps {
+  activeKiosk: KioskProfile;
+  onUpdateMenu: (updatedMenu: MenuItem[]) => void;
+  onToggleStock: (menuItemId: string) => void;
+}
+
+const DEFAULT_CATEGORIES: string[] = [
+  'Bebidas',
+  'Porções',
+  'Lanches',
+  'Refeições',
+  'Sobremesas',
+  'Petiscos',
+  'Pratos',
+  'Outros',
+];
+
+/**
+ * Utilitário de redimensionamento e compressão de imagens via HTML5 Canvas
+ * Comprime para JPEG com largura/altura máxima de 800px e qualidade 0.75 (~30KB-80KB)
+ */
+async function compressImageFile(file: File): Promise<{ dataUrl: string; mimeType: string; sizeBytes: number }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Erro ao ler arquivo da imagem.'));
+    reader.onload = (e) => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Formato de imagem inválido ou corrompido.'));
+      img.onload = () => {
+        const maxDimension = 800;
+        let width = img.width;
+        let height = img.height;
+
+        if (width > maxDimension || height > maxDimension) {
+          if (width > height) {
+            height = Math.round((height * maxDimension) / width);
+            width = maxDimension;
+          } else {
+            width = Math.round((width * maxDimension) / height);
+            height = maxDimension;
+          }
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          const raw = e.target?.result as string;
+          return resolve({ dataUrl: raw, mimeType: file.type || 'image/jpeg', sizeBytes: file.size });
+        }
+
+        ctx.drawImage(img, 0, 0, width, height);
+        const mimeType = 'image/jpeg';
+        const dataUrl = canvas.toDataURL(mimeType, 0.75);
+        const base64Len = dataUrl.length - (dataUrl.indexOf(',') + 1);
+        const sizeBytes = Math.ceil((base64Len * 3) / 4);
+
+        resolve({ dataUrl, mimeType, sizeBytes });
+      };
+      img.src = e.target?.result as string;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+export const KioskMenuManagementScreen: React.FC<KioskMenuManagementScreenProps> = ({
+  activeKiosk,
+  onUpdateMenu,
+  onToggleStock,
+}) => {
+  const [selectedCategory, setSelectedCategory] = useState<string>('Todas');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [editingItem, setEditingItem] = useState<MenuItem | null>(null);
+  const [deleteConfirmItem, setDeleteConfirmItem] = useState<MenuItem | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isUploadingImage, setIsUploadingImage] = useState(false);
+
+  // Form State
+  const [name, setName] = useState('');
+  const [category, setCategory] = useState<string>('Bebidas');
+  const [isNewCategory, setIsNewCategory] = useState(false);
+  const [customCategory, setCustomCategory] = useState('');
+  const [description, setDescription] = useState('');
+  const [price, setPrice] = useState<number | string>('');
+  const [prepTimeMinutes, setPrepTimeMinutes] = useState<number | string>(10);
+  const [servingInfo, setServingInfo] = useState('');
+  const [imageUrl, setImageUrl] = useState('');
+  const [imagePreview, setImagePreview] = useState<string | null>(null);
+  const [isStockControlled, setIsStockControlled] = useState(false);
+  const [stockQuantity, setStockQuantity] = useState<number | string>(50);
+  const [inStock, setInStock] = useState(true);
+
+  // Hidden File Inputs for Camera and Gallery
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+  const galleryInputRef = useRef<HTMLInputElement>(null);
+
+  // Unique category list derived from default + existing items in kiosk menu
+  const existingCategories = Array.from(
+    new Set([...DEFAULT_CATEGORIES, ...activeKiosk.menu.map((m) => m.category).filter(Boolean)])
+  );
+
+  const handleOpenAddModal = () => {
+    setEditingItem(null);
+    setName('');
+    const initialCat = selectedCategory === 'Todas' ? 'Bebidas' : selectedCategory;
+    setCategory(initialCat);
+    setIsNewCategory(false);
+    setCustomCategory('');
+    setDescription('');
+    setPrice('');
+    setPrepTimeMinutes(10);
+    setServingInfo('');
+    setImageUrl('');
+    setImagePreview(null);
+    setIsStockControlled(false);
+    setStockQuantity(50);
+    setInStock(true);
+    setErrorMessage(null);
+    setIsModalOpen(true);
+  };
+
+  const handleOpenEditModal = (item: MenuItem) => {
+    setEditingItem(item);
+    setName(item.name);
+    setCategory(item.category);
+    setIsNewCategory(false);
+    setCustomCategory('');
+    setDescription(item.description || '');
+    setPrice(item.price);
+    setPrepTimeMinutes(item.prepTimeMinutes || 10);
+    setServingInfo(item.servingInfo || '');
+    setImageUrl(item.imageUrl || '');
+    setImagePreview(item.imageUrl || null);
+    setIsStockControlled(item.stockQuantity !== undefined && item.stockQuantity !== null);
+    setStockQuantity(item.stockQuantity !== undefined && item.stockQuantity !== null ? item.stockQuantity : 50);
+    setInStock(item.inStock);
+    setErrorMessage(null);
+    setIsModalOpen(true);
+  };
+
+  const handleImageFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (!file.type.startsWith('image/')) {
+      setErrorMessage('Por favor selecione um arquivo de imagem válido (JPG, PNG ou WebP).');
+      return;
+    }
+
+    try {
+      setIsUploadingImage(true);
+      setErrorMessage(null);
+
+      // Comprime no cliente para diminuir tráfego e acelerar envio no celular
+      const compressed = await compressImageFile(file);
+      setImagePreview(compressed.dataUrl);
+
+      // Salva imagem no armazenamento persistente do backend associado ao quiosque
+      const uploadRes = await operationsApiClient.uploadProductImage(
+        activeKiosk.id,
+        compressed.dataUrl,
+        compressed.mimeType
+      );
+
+      if (uploadRes.success && uploadRes.data?.imageUrl) {
+        setImageUrl(uploadRes.data.imageUrl);
+      } else {
+        // Fallback: mantém dataUrl em preview e usa como fallback persistido
+        setImageUrl(compressed.dataUrl);
+      }
+    } catch (err) {
+      console.error('Erro ao processar foto:', err);
+      setErrorMessage('Erro ao comprimir e salvar imagem. Tente novamente.');
+    } finally {
+      setIsUploadingImage(false);
+      // Limpa input para permitir selecionar a mesma foto novamente se desejar
+      e.target.value = '';
+    }
+  };
+
+  const handleSaveProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = name.trim();
+    if (!cleanName) {
+      setErrorMessage('O nome do produto é obrigatório.');
+      return;
+    }
+
+    const finalCategory = isNewCategory ? customCategory.trim() : category.trim();
+    if (!finalCategory) {
+      setErrorMessage('A categoria do produto é obrigatória.');
+      return;
+    }
+
+    const numPrice = typeof price === 'number' ? price : parseFloat(String(price).replace(',', '.'));
+    if (isNaN(numPrice) || numPrice <= 0) {
+      setErrorMessage('Informe um preço de venda válido maior que zero (R$).');
+      return;
+    }
+
+    const numPrep = typeof prepTimeMinutes === 'number' ? prepTimeMinutes : parseInt(String(prepTimeMinutes), 10) || 10;
+    const finalStockQuantity = isStockControlled
+      ? typeof stockQuantity === 'number'
+        ? Math.max(0, Math.floor(stockQuantity))
+        : Math.max(0, parseInt(String(stockQuantity), 10) || 0)
+      : undefined;
+
+    setIsSubmitting(true);
+    setErrorMessage(null);
+
+    try {
+      if (editingItem) {
+        // Atualizar produto no backend
+        const updateRes = await operationsApiClient.updateMenuItem(activeKiosk.id, editingItem.id, {
+          name: cleanName,
+          category: finalCategory as MenuCategory,
+          description: description.trim(),
+          price: numPrice,
+          prepTimeMinutes: numPrep,
+          servingInfo: servingInfo.trim(),
+          imageUrl: imageUrl || '',
+          inStock,
+          stockQuantity: finalStockQuantity,
+        });
+
+        if (!updateRes.success || !updateRes.data) {
+          throw new Error(updateRes.errorMessage || 'Falha ao atualizar produto no servidor.');
+        }
+
+        const updatedProduct = updateRes.data;
+        const newMenu = activeKiosk.menu.map((m) => (m.id === editingItem.id ? updatedProduct : m));
+        onUpdateMenu(newMenu);
+        setToastMessage(`Produto "${cleanName}" atualizado com sucesso!`);
+      } else {
+        // Cadastrar novo produto no backend
+        const createRes = await operationsApiClient.addMenuItem(activeKiosk.id, {
+          name: cleanName,
+          category: finalCategory,
+          description: description.trim(),
+          price: numPrice,
+          prepTimeMinutes: numPrep,
+          servingInfo: servingInfo.trim(),
+          imageUrl: imageUrl || '',
+          inStock,
+          stockQuantity: finalStockQuantity,
+          voiceKeywords: cleanName.toLowerCase().split(/\s+/),
+        });
+
+        if (!createRes.success || !createRes.data) {
+          throw new Error(createRes.errorMessage || 'Falha ao cadastrar produto no servidor.');
+        }
+
+        const createdProduct = createRes.data;
+        onUpdateMenu([createdProduct, ...activeKiosk.menu]);
+        setToastMessage(`Produto "${cleanName}" adicionado ao cardápio com sucesso!`);
+      }
+
+      setIsModalOpen(false);
+      setTimeout(() => setToastMessage(null), 3500);
+    } catch (err: any) {
+      setErrorMessage(err.message || 'Erro ao comunicar com o servidor.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteConfirmItem) return;
+    const itemToDelete = deleteConfirmItem;
+
+    try {
+      setIsSubmitting(true);
+      const res = await operationsApiClient.deleteMenuItem(activeKiosk.id, itemToDelete.id);
+      if (!res.success) {
+        throw new Error(res.errorMessage || 'Falha ao excluir produto.');
+      }
+
+      const filtered = activeKiosk.menu.filter((m) => m.id !== itemToDelete.id);
+      onUpdateMenu(filtered);
+      setToastMessage(`Produto "${itemToDelete.name}" removido do cardápio.`);
+      setDeleteConfirmItem(null);
+      setTimeout(() => setToastMessage(null), 3500);
+    } catch (err: any) {
+      setErrorMessage(err.message || 'Erro ao excluir produto.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleQuickToggleStock = async (item: MenuItem) => {
+    const newInStock = !item.inStock;
+    try {
+      const res = await operationsApiClient.updateMenuItemStock(
+        activeKiosk.id,
+        item.id,
+        newInStock,
+        item.stockQuantity
+      );
+      if (res.success) {
+        const updated = activeKiosk.menu.map((m) => (m.id === item.id ? { ...m, inStock: newInStock } : m));
+        onUpdateMenu(updated);
+        onToggleStock(item.id);
+      }
+    } catch (err) {
+      console.error('Erro ao alternar estoque:', err);
+    }
+  };
+
+  // Filtragem dos itens por categoria e pesquisa
+  const filteredItems = activeKiosk.menu.filter((item) => {
+    const matchesCat = selectedCategory === 'Todas' || item.category === selectedCategory;
+    const matchesSearch =
+      searchQuery === '' ||
+      item.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      item.description.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      item.category.toLowerCase().includes(searchQuery.toLowerCase());
+
+    return matchesCat && matchesSearch;
+  });
+
+  return (
+    <div className="space-y-4 pb-20 animate-fade-in text-slate-900">
+      {/* Toast Feedback */}
+      {toastMessage && (
+        <div className="p-3 bg-emerald-50 border border-emerald-300 text-emerald-950 rounded-2xl text-xs flex items-center justify-between shadow-md animate-fade-in">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span className="font-bold">{toastMessage}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setToastMessage(null)}
+            className="text-emerald-700 font-bold p-1 hover:text-emerald-900"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Top Action Bar */}
+      <div className="bg-white rounded-3xl p-4 border border-slate-200 shadow-xs space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-1.5">
+              <UtensilsCrossed className="w-4 h-4 text-sky-600" />
+              <h2 className="text-base font-black text-slate-950 leading-tight">
+                Gerenciar Cardápio
+              </h2>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {activeKiosk.menu.length === 0
+                ? 'Cardápio vazio · Cadastre seus próprios produtos item por item'
+                : `${activeKiosk.menu.length} ${activeKiosk.menu.length === 1 ? 'produto cadastrado' : 'produtos cadastrados'} · Sincronizado com a areia`}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleOpenAddModal}
+            className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-black flex items-center gap-1.5 shadow-md shadow-sky-600/20 transition-all active:scale-95 shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4 stroke-[3]" />
+            <span>Adicionar Produto</span>
+          </button>
+        </div>
+
+        {/* Campo de Pesquisa */}
+        <div className="relative">
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Pesquisar produtos pelo nome ou descrição..."
+            className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-sky-500 font-medium"
+          />
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-600 p-0.5"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        {/* Categorias Dinâmicas com Contadores */}
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-1">
+          <button
+            type="button"
+            onClick={() => setSelectedCategory('Todas')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
+              selectedCategory === 'Todas'
+                ? 'bg-slate-950 text-white shadow-xs'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            Todas ({activeKiosk.menu.length})
+          </button>
+
+          {existingCategories.map((cat) => {
+            const count = activeKiosk.menu.filter((m) => m.category === cat).length;
+            return (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setSelectedCategory(cat)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap flex items-center gap-1 cursor-pointer ${
+                  selectedCategory === cat
+                    ? 'bg-sky-600 text-white shadow-xs'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                <span>{cat}</span>
+                <span className="text-[10px] opacity-80 font-mono">({count})</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Lista de Produtos do Quiosque */}
+      <div className="space-y-3">
+        {filteredItems.length === 0 ? (
+          <div className="p-8 text-center bg-white rounded-3xl border border-slate-200 text-slate-500 space-y-3 shadow-xs">
+            <div className="w-12 h-12 rounded-2xl bg-sky-50 text-sky-600 flex items-center justify-center mx-auto">
+              <UtensilsCrossed className="w-6 h-6 stroke-[1.5]" />
+            </div>
+            <div>
+              <h3 className="text-sm font-black text-slate-900">
+                {activeKiosk.menu.length === 0
+                  ? 'Nenhum produto cadastrado ainda'
+                  : 'Nenhum produto encontrado nesta busca'}
+              </h3>
+              <p className="text-xs text-slate-500 max-w-xs mx-auto mt-1">
+                {activeKiosk.menu.length === 0
+                  ? 'Seu quiosque começa com o cardápio limpo. Toque no botão abaixo para adicionar seus pratos, porções e bebidas com fotos reais.'
+                  : 'Tente limpar a busca ou mudar o filtro de categoria.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleOpenAddModal}
+              className="px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-black inline-flex items-center gap-1.5 shadow-sm active:scale-95 cursor-pointer"
+            >
+              <Plus className="w-4 h-4 stroke-[3]" />
+              <span>Cadastrar Primeiro Produto</span>
+            </button>
+          </div>
+        ) : (
+          filteredItems.map((item) => (
+            <div
+              key={item.id}
+              className={`bg-white rounded-2xl overflow-hidden border transition-all p-3 flex gap-3 ${
+                item.inStock ? 'border-slate-200 shadow-2xs' : 'border-slate-200 bg-slate-50/80 opacity-80'
+              }`}
+            >
+              {/* Foto Real do Produto */}
+              <div className="w-24 h-24 rounded-xl overflow-hidden bg-slate-100 shrink-0 relative border border-slate-100">
+                {item.imageUrl ? (
+                  <ResilientImage
+                    src={item.imageUrl}
+                    alt={item.name}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="w-full h-full flex flex-col items-center justify-center text-slate-300 p-2 text-center bg-slate-50">
+                    <ImageIcon className="w-6 h-6" />
+                    <span className="text-[9px] font-bold text-slate-400 mt-1">Sem foto</span>
+                  </div>
+                )}
+                {!item.inStock && (
+                  <div className="absolute inset-0 bg-slate-950/70 flex items-center justify-center p-1 text-center">
+                    <span className="text-[10px] font-black text-red-200 uppercase tracking-wider">
+                      Esgotado
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Informações do Produto */}
+              <div className="flex-1 min-w-0 flex flex-col justify-between">
+                <div>
+                  <div className="flex items-center justify-between gap-1 mb-1">
+                    <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-md bg-sky-50 text-sky-700">
+                      {item.category}
+                    </span>
+                    <span className="text-[10px] text-slate-500 font-mono">
+                      ~{item.prepTimeMinutes || 10} min
+                    </span>
+                  </div>
+
+                  <h3 className="text-xs font-black text-slate-950 leading-snug line-clamp-1">
+                    {item.name}
+                  </h3>
+                  {item.description && (
+                    <p className="text-[11px] text-slate-500 line-clamp-2 mt-0.5 leading-relaxed">
+                      {item.description}
+                    </p>
+                  )}
+                  {item.stockQuantity !== undefined && (
+                    <div className="mt-1 flex items-center gap-1 text-[10px] font-bold text-slate-600">
+                      <Package className="w-3 h-3 text-slate-400" />
+                      <span>Estoque: {item.stockQuantity} un</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Preço e Ações do Quiosque */}
+                <div className="flex items-center justify-between pt-2 border-t border-slate-100 mt-1">
+                  <span className="text-sm font-black font-mono tabular-nums text-slate-950">
+                    R$ {item.price.toFixed(2).replace('.', ',')}
+                  </span>
+
+                  <div className="flex items-center gap-1.5">
+                    {/* Botão de Alternar Disponibilidade */}
+                    <button
+                      type="button"
+                      onClick={() => handleQuickToggleStock(item)}
+                      className={`px-2 py-1 rounded-lg text-[10px] font-black transition-colors cursor-pointer ${
+                        item.inStock
+                          ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200'
+                          : 'bg-amber-100 text-amber-800 hover:bg-amber-200'
+                      }`}
+                      title={item.inStock ? 'Marcar como Esgotado' : 'Marcar como Disponível'}
+                    >
+                      {item.inStock ? 'Disponível ✓' : 'Esgotado'}
+                    </button>
+
+                    {/* Botão Editar */}
+                    <button
+                      type="button"
+                      onClick={() => handleOpenEditModal(item)}
+                      className="p-1.5 rounded-lg text-slate-600 hover:text-slate-950 hover:bg-slate-100 transition-colors cursor-pointer"
+                      title="Editar produto"
+                      aria-label={`Editar ${item.name}`}
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                    </button>
+
+                    {/* Botão Excluir */}
+                    <button
+                      type="button"
+                      onClick={() => setDeleteConfirmItem(item)}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+                      title="Remover produto"
+                      aria-label={`Excluir ${item.name}`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+
+      {/* Inputs Ocultos de Câmera e Galeria */}
+      <input
+        ref={cameraInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        className="hidden"
+        onChange={handleImageFileChange}
+      />
+      <input
+        ref={galleryInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={handleImageFileChange}
+      />
+
+      {/* ========================================================================= */}
+      {/* MODAL DE CADASTRO / EDIÇÃO DE PRODUTO                                     */}
+      {/* ========================================================================= */}
+      {isModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-3 sm:p-4 bg-slate-950/70 backdrop-blur-xs animate-fade-in">
+          <div className="w-full max-w-lg bg-white rounded-3xl p-5 shadow-2xl border border-slate-200 space-y-4 max-h-[92vh] overflow-y-auto">
+            {/* Cabeçalho do Modal */}
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2">
+                <UtensilsCrossed className="w-5 h-5 text-sky-600" />
+                <h3 className="text-sm font-black text-slate-950">
+                  {editingItem ? 'Editar Produto' : 'Adicionar Novo Produto'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsModalOpen(false)}
+                className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {errorMessage && (
+              <div className="p-3 bg-red-50 border border-red-200 text-red-800 rounded-xl text-xs flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                <span>{errorMessage}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleSaveProduct} className="space-y-4">
+              {/* Foto Real do Produto */}
+              <div className="space-y-2">
+                <label className="block text-xs font-bold text-slate-800">
+                  Foto Real do Produto
+                </label>
+
+                <div className="flex items-center gap-3">
+                  {/* Prévia da Foto */}
+                  <div className="w-20 h-20 rounded-2xl overflow-hidden bg-slate-100 border border-slate-200 shrink-0 relative flex items-center justify-center">
+                    {imagePreview ? (
+                      <img
+                        src={imagePreview}
+                        alt="Prévia"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="text-center p-1 text-slate-400">
+                        <Camera className="w-6 h-6 mx-auto mb-0.5" />
+                        <span className="text-[9px] block">Sem foto</span>
+                      </div>
+                    )}
+                    {isUploadingImage && (
+                      <div className="absolute inset-0 bg-slate-900/60 flex items-center justify-center text-white text-[10px] font-bold">
+                        Enviando...
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Botões de Ação para Foto (Câmera ou Galeria) */}
+                  <div className="flex-1 space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => cameraInputRef.current?.click()}
+                        disabled={isUploadingImage}
+                        className="flex-1 py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <Camera className="w-3.5 h-3.5 text-sky-600" />
+                        <span>Tirar Foto</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => galleryInputRef.current?.click()}
+                        disabled={isUploadingImage}
+                        className="flex-1 py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <ImageIcon className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>Galeria</span>
+                      </button>
+                    </div>
+
+                    {imagePreview && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setImagePreview(null);
+                          setImageUrl('');
+                        }}
+                        className="text-[11px] font-bold text-rose-600 hover:underline"
+                      >
+                        Remover foto selecionada
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Nome do Produto */}
+              <div>
+                <label className="block text-xs font-bold text-slate-800 mb-1">
+                  Nome do Produto <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Ex: Isca de Peixe Crocante, Água de Coco..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500 font-medium"
+                />
+              </div>
+
+              {/* Categoria do Produto */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-bold text-slate-800">
+                    Categoria <span className="text-red-500">*</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsNewCategory(!isNewCategory);
+                      if (!isNewCategory) setCustomCategory('');
+                    }}
+                    className="text-[11px] font-bold text-sky-600 hover:underline"
+                  >
+                    {isNewCategory ? 'Voltar para lista' : '+ Criar nova categoria'}
+                  </button>
+                </div>
+
+                {isNewCategory ? (
+                  <input
+                    type="text"
+                    required
+                    value={customCategory}
+                    onChange={(e) => setCustomCategory(e.target.value)}
+                    placeholder="Ex: Lanches Naturais, Frutos do Mar..."
+                    className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500 font-medium"
+                  />
+                ) : (
+                  <select
+                    value={category}
+                    onChange={(e) => setCategory(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500 font-medium cursor-pointer"
+                  >
+                    {existingCategories.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              {/* Preço de Venda e Tempo de Preparo */}
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-800 mb-1">
+                    Preço de Venda (R$) <span className="text-red-500">*</span>
+                  </label>
+                  <div className="relative">
+                    <span className="absolute left-3 top-2 text-xs font-mono font-bold text-slate-400">R$</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.5"
+                      required
+                      value={price}
+                      onChange={(e) => setPrice(e.target.value)}
+                      placeholder="0,00"
+                      className="w-full pl-9 pr-3 py-2 text-xs font-mono font-black bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-800 mb-1">
+                    Preparo Estimado (min)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="number"
+                      min="0"
+                      max="180"
+                      value={prepTimeMinutes}
+                      onChange={(e) => setPrepTimeMinutes(e.target.value)}
+                      className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+                    />
+                    <Clock className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-2.5" />
+                  </div>
+                </div>
+              </div>
+
+              {/* Descrição Opcional */}
+              <div>
+                <label className="block text-xs font-bold text-slate-800 mb-1">
+                  Descrição / Ingredientes (Opcional)
+                </label>
+                <textarea
+                  rows={2}
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="Ex: Iscas de badejo empanadas na panko, servidas com limão e tártaro..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500 resize-none font-medium"
+                />
+              </div>
+
+              {/* Controle de Estoque */}
+              <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <span className="text-xs font-black text-slate-900 block">
+                      Controle de Estoque
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      {isStockControlled ? 'Controlando unidades disponíveis' : 'Estoque não controlado (ilimitado)'}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsStockControlled(!isStockControlled)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                      isStockControlled
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-200 text-slate-700'
+                    }`}
+                  >
+                    {isStockControlled ? 'Controlar Quantidade' : 'Estoque Ilimitado'}
+                  </button>
+                </div>
+
+                {isStockControlled && (
+                  <div className="pt-2 border-t border-slate-200 flex items-center gap-2">
+                    <label className="text-xs font-bold text-slate-700 whitespace-nowrap">
+                      Unidades disponíveis:
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={stockQuantity}
+                      onChange={(e) => setStockQuantity(e.target.value)}
+                      className="w-24 px-3 py-1.5 text-xs font-mono font-bold bg-white border border-slate-300 rounded-xl text-slate-900 focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Disponibilidade para Venda */}
+              <div className="flex items-center justify-between p-3 bg-slate-50 rounded-2xl border border-slate-200">
+                <div>
+                  <span className="text-xs font-black text-slate-900 block">
+                    Disponibilidade para Venda
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    Define se os clientes na praia podem pedir o produto
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setInStock(!inStock)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer ${
+                    inStock
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'bg-rose-100 text-rose-800 border border-rose-300'
+                  }`}
+                >
+                  {inStock ? 'Disponível ✓' : 'Indisponível / Esgotado'}
+                </button>
+              </div>
+
+              {/* Botões Salvar e Cancelar */}
+              <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setIsModalOpen(false)}
+                  disabled={isSubmitting}
+                  className="px-4 py-2 text-xs font-bold text-slate-600 hover:text-slate-900 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmitting}
+                  className="px-5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-black shadow-md shadow-sky-600/20 transition-all active:scale-95 cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+                >
+                  {isSubmitting ? (
+                    <span>Salvando...</span>
+                  ) : (
+                    <>
+                      <Check className="w-4 h-4 stroke-[3]" />
+                      <span>{editingItem ? 'Salvar Alterações' : 'Salvar Produto'}</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL DE CONFIRMAÇÃO DE EXCLUSÃO DE PRODUTO                               */}
+      {/* ========================================================================= */}
+      {deleteConfirmItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs animate-fade-in">
+          <div className="w-full max-w-sm bg-white rounded-3xl p-5 shadow-2xl border border-slate-200 space-y-4">
+            <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto">
+              <Trash2 className="w-6 h-6 stroke-[2]" />
+            </div>
+
+            <div className="text-center space-y-1">
+              <h3 className="text-sm font-black text-slate-950">
+                Excluir Produto do Cardápio?
+              </h3>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Tem certeza que deseja remover o produto{' '}
+                <strong className="text-slate-900 font-bold">"{deleteConfirmItem.name}"</strong>?
+              </p>
+              <p className="text-[11px] text-slate-400">
+                Pedidos antigos já realizados continuarão registrados sem alteração de valores.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmItem(null)}
+                disabled={isSubmitting}
+                className="py-2.5 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors cursor-pointer"
+              >
+                Cancelar
+              </button>
+
+              <button
+                type="button"
+                onClick={handleConfirmDelete}
+                disabled={isSubmitting}
+                className="py-2.5 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black shadow-md shadow-rose-600/20 transition-all active:scale-95 cursor-pointer disabled:opacity-50"
+              >
+                {isSubmitting ? 'Excluindo...' : 'Sim, Excluir'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,875 @@
+import React, { useState, useEffect } from 'react';
+import {
+  Building2,
+  CheckCircle2,
+  Clock,
+  Percent,
+  ShieldCheck,
+  MapPin,
+  Phone,
+  Mail,
+  User,
+  FileText,
+  Sparkles,
+  Save,
+  PlusCircle,
+  HelpCircle,
+  AlertCircle,
+  ShieldAlert,
+  Lock,
+  AlertTriangle,
+} from 'lucide-react';
+import { KioskProfile } from '../data/kiosksData';
+import { validateDocument, formatCPF, formatCNPJ } from '../utils/documentValidator';
+import { ContactVerificationModal } from './ContactVerificationModal';
+import {
+  ContactVerificationStatus,
+  EstablishmentApprovalStatus,
+  KioskUserRole,
+  ROLE_PERMISSIONS,
+  VerificationProofToken,
+} from '../services/contactVerification';
+import { verificationApiClient } from '../services/contactVerification/apiClient';
+
+interface KioskRegistrationScreenProps {
+  activeKiosk: KioskProfile;
+  onUpdateKiosk: (updated: KioskProfile) => void;
+  onRegisterNewKiosk?: (newKiosk: KioskProfile) => void;
+}
+
+export const KioskRegistrationScreen: React.FC<KioskRegistrationScreenProps> = ({
+  activeKiosk,
+  onUpdateKiosk,
+  onRegisterNewKiosk,
+}) => {
+  const [formMode, setFormMode] = useState<'current' | 'new'>('current');
+
+  // Form State initialized from active kiosk
+  const [documentType, setDocumentType] = useState<'CNPJ' | 'CPF'>(
+    activeKiosk.documentType || (activeKiosk.cpf ? 'CPF' : 'CNPJ')
+  );
+  const [documentNumber, setDocumentNumber] = useState<string>(
+    activeKiosk.documentNumber || activeKiosk.cpf || activeKiosk.cnpj || '24.918.402/0001-88'
+  );
+  const [docError, setDocError] = useState<string | null>(null);
+
+  const [name, setName] = useState(activeKiosk.name || '');
+  const [legalName, setLegalName] = useState(
+    activeKiosk.legalName ||
+      (activeKiosk.documentType === 'CPF'
+        ? activeKiosk.managerName || 'Marcelo Vasconcelos'
+        : 'Maresia Gastronomia da Orla Ltda')
+  );
+  const [beach, setBeach] = useState(activeKiosk.beach || 'Praia de Ipanema');
+  const [address, setAddress] = useState(activeKiosk.address || 'Av. Vieira Souto, Posto 9');
+  const [city, setCity] = useState(activeKiosk.city || 'Rio de Janeiro');
+  const [state, setState] = useState(activeKiosk.state || 'RJ');
+  const [phone, setPhone] = useState(activeKiosk.phone || '(21) 3209-8800');
+  const [whatsapp, setWhatsapp] = useState(activeKiosk.whatsapp || '(21) 99812-4410');
+  const [email, setEmail] = useState(activeKiosk.email || 'contato@quiosquemaresia.com.br');
+  const [managerName, setManagerName] = useState(activeKiosk.managerName || 'Marcelo Vasconcelos');
+  const [totalUmbrellas, setTotalUmbrellas] = useState(activeKiosk.totalUmbrellas || 40);
+
+  const [phoneProofToken, setPhoneProofToken] = useState<VerificationProofToken | undefined>(
+    activeKiosk.phoneVerificationProof
+  );
+  const [emailProofToken, setEmailProofToken] = useState<VerificationProofToken | undefined>(
+    activeKiosk.emailVerificationProof
+  );
+
+  // Estados de verificação protegidos: iniciam SEMPRE como 'pendente'
+  // O cliente NUNCA presume verificação a partir do localStorage sem conferência criptográfica com o servidor
+  const [phoneVerificationStatus, setPhoneVerificationStatus] = useState<ContactVerificationStatus>('pendente');
+  const [emailVerificationStatus, setEmailVerificationStatus] = useState<ContactVerificationStatus>('pendente');
+
+  // Re-valida tokens com o backend de forma assíncrona (anti-tampering de localStorage e fail-secure se offline)
+  useEffect(() => {
+    const kioskTargetId = activeKiosk.id || activeKiosk.name;
+    if (phoneProofToken) {
+      verificationApiClient
+        .validateServerToken(phoneProofToken, 'quiosque_responsavel', kioskTargetId)
+        .then((res) => {
+          if (!res.isValid) {
+            setPhoneVerificationStatus('pendente');
+            setPhoneProofToken(undefined);
+          } else {
+            setPhoneVerificationStatus('verificado');
+          }
+        })
+        .catch(() => {
+          // Servidor indisponível ou falha: mantém pendente (NUNCA verificado por padrão)
+          setPhoneVerificationStatus('pendente');
+          setPhoneProofToken(undefined);
+        });
+    } else {
+      setPhoneVerificationStatus('pendente');
+    }
+  }, [phoneProofToken, activeKiosk.id, activeKiosk.name]);
+
+  useEffect(() => {
+    const kioskTargetId = activeKiosk.id || activeKiosk.name;
+    if (emailProofToken) {
+      verificationApiClient
+        .validateServerToken(emailProofToken, 'quiosque_responsavel', kioskTargetId)
+        .then((res) => {
+          if (!res.isValid) {
+            setEmailVerificationStatus('pendente');
+            setEmailProofToken(undefined);
+          } else {
+            setEmailVerificationStatus('verificado');
+          }
+        })
+        .catch(() => {
+          // Servidor indisponível ou falha: mantém pendente (NUNCA verificado por padrão)
+          setEmailVerificationStatus('pendente');
+          setEmailProofToken(undefined);
+        });
+    } else {
+      setEmailVerificationStatus('pendente');
+    }
+  }, [emailProofToken, activeKiosk.id, activeKiosk.name]);
+  const [establishmentApprovalStatus, setEstablishmentApprovalStatus] = useState<EstablishmentApprovalStatus>(
+    activeKiosk.establishmentApprovalStatus || 'pendente_documentacao'
+  );
+  const [userRole, setUserRole] = useState<KioskUserRole>(
+    activeKiosk.userRole || 'proprietario'
+  );
+  const [isVerificationModalOpen, setIsVerificationModalOpen] = useState(false);
+  const [modalVerificationType, setModalVerificationType] = useState<'phone' | 'email'>('phone');
+
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const handleDocumentTypeChange = (type: 'CNPJ' | 'CPF') => {
+    setDocumentType(type);
+    setDocError(null);
+    if (type === 'CPF') {
+      setDocumentNumber('529.982.247-25');
+      if (legalName === 'Maresia Gastronomia da Orla Ltda' || !legalName) {
+        setLegalName(managerName || 'Marcelo Vasconcelos');
+      }
+    } else {
+      setDocumentNumber('24.918.402/0001-88');
+      if (legalName === managerName || !legalName) {
+        setLegalName('Maresia Gastronomia da Orla Ltda');
+      }
+    }
+  };
+
+  const handleDocumentNumberChange = (val: string) => {
+    setDocError(null);
+    if (documentType === 'CPF') {
+      setDocumentNumber(formatCPF(val));
+    } else {
+      setDocumentNumber(formatCNPJ(val));
+    }
+  };
+
+  const handlePhoneChange = (val: string, setter: (v: string) => void) => {
+    const digits = val.replace(/\D/g, '').slice(0, 11);
+    let formatted = digits;
+    if (digits.length > 2) formatted = `(${digits.slice(0, 2)}) ${digits.slice(2)}`;
+    if (digits.length > 7) formatted = `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
+    setter(formatted);
+  };
+
+  const handleSave = (e: React.FormEvent) => {
+    e.preventDefault();
+
+    // Validação real de CPF / CNPJ (Módulo 11)
+    const valResult = validateDocument(documentNumber, documentType);
+    if (!valResult.isValid) {
+      setDocError(valResult.errorMessage || `Informe um ${documentType} válido.`);
+      return;
+    }
+    setDocError(null);
+
+    if (formMode === 'current') {
+      const updated: KioskProfile = {
+        ...activeKiosk,
+        name,
+        legalName,
+        documentType,
+        documentNumber,
+        cnpj: documentType === 'CNPJ' ? documentNumber : undefined,
+        cpf: documentType === 'CPF' ? documentNumber : undefined,
+        beach,
+        address,
+        city,
+        state,
+        phone,
+        whatsapp,
+        email,
+        phoneVerificationStatus,
+        phoneVerificationProof: phoneVerificationStatus === 'verificado' ? phoneProofToken : undefined,
+        emailVerificationStatus,
+        emailVerificationProof: emailVerificationStatus === 'verificado' ? emailProofToken : undefined,
+        establishmentApprovalStatus,
+        userRole,
+        managerName,
+        totalUmbrellas: Number(totalUmbrellas),
+        trialDaysLeft: activeKiosk.trialDaysLeft ?? 30,
+        isTrialActive: activeKiosk.isTrialActive ?? true,
+      };
+
+      onUpdateKiosk(updated);
+      setToastMessage('Dados do quiosque atualizados com sucesso!');
+      setTimeout(() => setToastMessage(null), 3500);
+    } else {
+      // Register New Kiosk
+      const newKioskId = `kiosk-${Date.now()}`;
+      const newProfile: KioskProfile = {
+        id: newKioskId,
+        code: `ORLA-${state}-${Math.floor(100 + Math.random() * 900)}`,
+        name,
+        legalName,
+        documentType,
+        documentNumber,
+        cnpj: documentType === 'CNPJ' ? documentNumber : undefined,
+        cpf: documentType === 'CPF' ? documentNumber : undefined,
+        beach,
+        address,
+        city,
+        state,
+        region: 'Sudeste',
+        phone,
+        whatsapp,
+        email,
+        phoneVerificationStatus,
+        phoneVerificationProof: phoneVerificationStatus === 'verificado' ? phoneProofToken : undefined,
+        emailVerificationStatus,
+        emailVerificationProof: emailVerificationStatus === 'verificado' ? emailProofToken : undefined,
+        establishmentApprovalStatus: 'pendente_documentacao',
+        userRole,
+        managerName,
+        totalUmbrellas: Number(totalUmbrellas),
+        occupiedUmbrellas: 0,
+        activeOrdersCount: 0,
+        avgWaitMinutes: 15,
+        monthlyRevenue: 0,
+        monthlyGrowthPercent: 0,
+        targetGrowthPercent: 30,
+        monetizationModel: 'percentage',
+        fixedMonthlyFee: 790,
+        commissionPercentage: 2.0, // 2% pós período gratuito
+        rating: 5.0,
+        trialDaysLeft: 30, // 30 dias gratuitos
+        trialStartDate: new Date().toLocaleDateString('pt-BR'),
+        isTrialActive: true,
+        attendants: [
+          {
+            id: `att-${Date.now()}-1`,
+            name: 'Atendente Principal',
+            role: 'Garçom de Areia',
+            isAvailable: true,
+            avatarInitials: 'AP',
+          },
+        ],
+        menu: [...activeKiosk.menu],
+        umbrellas: Array.from({ length: Math.min(10, Number(totalUmbrellas)) }, (_, i) => ({
+          umbrellaNumber: i + 1,
+          qrCodeHash: `QR-${newKioskId}-GS${i + 1}`,
+          status: 'Livre' as const,
+          customerName: '',
+          customerPhone: '',
+          securityCode: '',
+          cardBrand: 'Mastercard',
+          cardLast4: '',
+          cardTokenVerified: false,
+          locationEnabled: true,
+          coordinates: 'Orla da Praia',
+          peopleCount: 2,
+          limitMode: 'per_person' as const,
+          spendingLimit: 120,
+          checkInTime: '',
+        })),
+        orders: [],
+      };
+
+      if (onRegisterNewKiosk) {
+        onRegisterNewKiosk(newProfile);
+      } else {
+        onUpdateKiosk(newProfile);
+      }
+
+      setToastMessage(`Novo quiosque "${name}" cadastrado com 30 dias gratuitos!`);
+      setFormMode('current');
+      setTimeout(() => setToastMessage(null), 3500);
+    }
+  };
+
+  const handleStartNewRegistration = () => {
+    setFormMode('new');
+    setName('');
+    setLegalName('');
+    setDocumentType('CNPJ');
+    setDocumentNumber('');
+    setDocError(null);
+    setBeach('');
+    setAddress('');
+    setCity('');
+    setState('RJ');
+    setPhone('');
+    setWhatsapp('');
+    setEmail('');
+    setManagerName('');
+    setTotalUmbrellas(30);
+  };
+
+  const handleLoadCurrentKiosk = () => {
+    setFormMode('current');
+    setName(activeKiosk.name || '');
+    setLegalName(
+      activeKiosk.legalName ||
+        (activeKiosk.documentType === 'CPF'
+          ? activeKiosk.managerName || 'Marcelo Vasconcelos'
+          : 'Maresia Gastronomia da Orla Ltda')
+    );
+    setDocumentType(activeKiosk.documentType || (activeKiosk.cpf ? 'CPF' : 'CNPJ'));
+    setDocumentNumber(
+      activeKiosk.documentNumber || activeKiosk.cpf || activeKiosk.cnpj || '24.918.402/0001-88'
+    );
+    setDocError(null);
+    setBeach(activeKiosk.beach || 'Praia de Ipanema');
+    setAddress(activeKiosk.address || 'Av. Vieira Souto, Posto 9');
+    setCity(activeKiosk.city || 'Rio de Janeiro');
+    setState(activeKiosk.state || 'RJ');
+    setPhone(activeKiosk.phone || '(21) 3209-8800');
+    setWhatsapp(activeKiosk.whatsapp || '(21) 99812-4410');
+    setEmail(activeKiosk.email || 'contato@quiosquemaresia.com.br');
+    setManagerName(activeKiosk.managerName || 'Marcelo Vasconcelos');
+    setTotalUmbrellas(activeKiosk.totalUmbrellas || 40);
+  };
+
+  return (
+    <div className="space-y-4 pb-20 animate-fade-in">
+      {/* Toast Feedback */}
+      {toastMessage && (
+        <div className="p-3 bg-emerald-50 border border-emerald-300 text-emerald-950 rounded-2xl text-xs flex items-center justify-between shadow-md">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span className="font-bold">{toastMessage}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setToastMessage(null)}
+            className="text-emerald-700 hover:text-emerald-950 font-bold p-1"
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* BANNER OFICIAL DE OFERTA: 30 DIAS GRATUITOS + TAXA DE 2% (SEM A TAXA DE SERVIÇO) */}
+      {/* ========================================================================= */}
+      <div className="p-5 rounded-3xl bg-gradient-to-br from-amber-500 via-amber-600 to-orange-600 text-white shadow-xl space-y-3 relative overflow-hidden">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-12 h-12 rounded-2xl bg-white text-amber-600 flex items-center justify-center shadow-lg font-black shrink-0">
+              <Sparkles className="w-6 h-6 stroke-[2.5]" />
+            </div>
+            <div>
+              <span className="text-[10px] uppercase font-black tracking-widest bg-slate-950/20 px-2.5 py-0.5 rounded-full inline-block">
+                Condições Especiais de Adesão
+              </span>
+              <h2 className="text-xl font-black tracking-tight leading-tight mt-1">
+                30 Dias de Teste 100% Gratuito
+              </h2>
+            </div>
+          </div>
+
+          <div className="text-right shrink-0">
+            <span className="px-3 py-1 rounded-xl bg-slate-950/30 text-white text-xs font-mono font-bold backdrop-blur-xs">
+              Taxa Zero no Início
+            </span>
+          </div>
+        </div>
+
+        <p className="text-xs text-amber-50 leading-relaxed font-medium">
+          Cadastre seu quiosque e comece a atender os guarda-sóis na areia hoje mesmo com{' '}
+          <strong>acesso completo e ilimitado sem custo por 30 dias</strong>.
+        </p>
+
+        {/* Card explicativo com a regra obrigatória de 2% e exclusão da taxa de serviço */}
+        <div className="p-3.5 bg-slate-950/30 backdrop-blur-md rounded-2xl border border-white/20 space-y-2 text-xs">
+          <div className="flex items-center gap-2 text-amber-200 font-bold">
+            <Percent className="w-4 h-4 text-amber-300" />
+            <span>Após os 30 dias gratuitos:</span>
+          </div>
+          <ul className="space-y-1.5 text-[11px] text-amber-100">
+            <li className="flex items-start gap-1.5">
+              <span className="text-amber-300 font-bold">✓</span>
+              <span>
+                <strong>Taxa de apenas 2,0%</strong> sobre o consumo dos produtos vendidos.
+              </span>
+            </li>
+            <li className="flex items-start gap-1.5">
+              <span className="text-amber-300 font-bold">✓</span>
+              <span>
+                <strong>A taxa de serviço (10% do garçom) é 100% livre de comissão:</strong> pertence com exclusividade ao quiosque e sua equipe na areia, sem nenhum desconto do PraiaPay!
+              </span>
+            </li>
+            <li className="flex items-start gap-1.5">
+              <span className="text-amber-300 font-bold">✓</span>
+              <span>
+                Maquininha física de cartão do próprio quiosque na areia.
+              </span>
+            </li>
+          </ul>
+        </div>
+      </div>
+
+      {/* Seletor de Modo: Editar Atual vs Novo Quiosque */}
+      <div className="p-1 bg-slate-200/80 rounded-2xl grid grid-cols-2 gap-1 text-xs font-bold">
+        <button
+          type="button"
+          onClick={handleLoadCurrentKiosk}
+          className={`py-2.5 rounded-xl transition-all flex items-center justify-center gap-1.5 ${
+            formMode === 'current'
+              ? 'bg-white text-slate-900 shadow-sm'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <Building2 className="w-4 h-4 text-sky-600" />
+          <span>Quiosque Atual ({activeKiosk.name})</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleStartNewRegistration}
+          className={`py-2.5 rounded-xl transition-all flex items-center justify-center gap-1.5 ${
+            formMode === 'new'
+              ? 'bg-white text-slate-900 shadow-sm'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <PlusCircle className="w-4 h-4 text-amber-600" />
+          <span>+ Cadastrar Novo Quiosque</span>
+        </button>
+      </div>
+
+      {/* Formulário de Cadastro do Estabelecimento */}
+      <form onSubmit={handleSave} className="bg-white rounded-3xl p-5 border border-slate-200 shadow-sm space-y-4">
+        <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+          <div className="flex items-center gap-2">
+            <Building2 className="w-5 h-5 text-sky-600" />
+            <h3 className="text-sm font-bold text-slate-900">
+              {formMode === 'current' ? 'Dados do Estabelecimento' : 'Novo Estabelecimento PraiaPay'}
+            </h3>
+          </div>
+          <span className="text-[11px] font-mono font-bold text-slate-500">
+            {formMode === 'current' ? activeKiosk.code : 'Novo Cadastro'}
+          </span>
+        </div>
+
+        {/* 1. SELETOR DE MODALIDADE: PJ (CNPJ) VS PF (CPF) */}
+        <div className="space-y-3">
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-1">
+              Tipo de Inscrição do Estabelecimento:
+            </label>
+            <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-2xl">
+              <button
+                type="button"
+                onClick={() => handleDocumentTypeChange('CNPJ')}
+                className={`py-2 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                  documentType === 'CNPJ'
+                    ? 'bg-white text-slate-950 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Building2 className="w-4 h-4 text-sky-600" />
+                <span>Pessoa Jurídica (CNPJ)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDocumentTypeChange('CPF')}
+                className={`py-2 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                  documentType === 'CPF'
+                    ? 'bg-white text-slate-950 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <User className="w-4 h-4 text-amber-600" />
+                <span>Pessoa Física (CPF)</span>
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-1">
+              Nome Fantasia do Quiosque / Barraca *
+            </label>
+            <input
+              type="text"
+              required
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={documentType === 'CPF' ? 'Ex: Barraca do Zé da Areia' : 'Ex: Quiosque Maresia Posto 9'}
+              className="w-full px-3 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500 font-medium"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                {documentType === 'CNPJ' ? 'Razão Social do Estabelecimento *' : 'Nome Completo do Titular (PF) *'}
+              </label>
+              <input
+                type="text"
+                required
+                value={legalName}
+                onChange={(e) => setLegalName(e.target.value)}
+                placeholder={documentType === 'CPF' ? 'Ex: José da Silva Santos' : 'Ex: Maresia Gastronomia da Orla Ltda'}
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-bold text-slate-700">
+                  {documentType === 'CNPJ' ? 'CNPJ do Estabelecimento *' : 'CPF do Titular / Autônomo *'}
+                </label>
+                <span className="text-[10px] text-slate-500 font-mono">
+                  Validação Módulo 11
+                </span>
+              </div>
+              <input
+                type="text"
+                required
+                value={documentNumber}
+                onChange={(e) => handleDocumentNumberChange(e.target.value)}
+                placeholder={documentType === 'CPF' ? '000.000.000-00' : '00.000.000/0000-00'}
+                maxLength={documentType === 'CPF' ? 14 : 18}
+                className={`w-full px-3 py-2 text-xs font-mono tabular-nums bg-slate-50 border rounded-xl text-slate-900 focus:outline-none ${
+                  docError ? 'border-rose-500 bg-rose-50/50 focus:border-rose-600' : 'border-slate-200 focus:border-sky-500'
+                }`}
+              />
+              {docError && (
+                <p className="text-[11px] text-rose-600 font-bold mt-1 flex items-center gap-1">
+                  <span>⚠</span>
+                  <span>{docError}</span>
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* 2. LOCALIZAÇÃO E ENDEREÇO */}
+        <div className="space-y-3 pt-2 border-t border-slate-100">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+            <MapPin className="w-4 h-4 text-sky-600" />
+            <span>Localização e Endereço na Orla</span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Praia / Orla *
+              </label>
+              <input
+                type="text"
+                required
+                value={beach}
+                onChange={(e) => setBeach(e.target.value)}
+                placeholder="Ex: Praia de Ipanema"
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Ponto de Referência / Posto / Endereço *
+              </label>
+              <input
+                type="text"
+                required
+                value={address}
+                onChange={(e) => setAddress(e.target.value)}
+                placeholder="Ex: Av. Vieira Souto, Posto 9"
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Cidade *
+              </label>
+              <input
+                type="text"
+                required
+                value={city}
+                onChange={(e) => setCity(e.target.value)}
+                placeholder="Rio de Janeiro"
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Estado (UF) *
+              </label>
+              <select
+                value={state}
+                onChange={(e) => setState(e.target.value)}
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+              >
+                <option value="RJ">Rio de Janeiro (RJ)</option>
+                <option value="SP">São Paulo (SP)</option>
+                <option value="SC">Santa Catarina (SC)</option>
+                <option value="CE">Ceará (CE)</option>
+                <option value="BA">Bahia (BA)</option>
+                <option value="PE">Pernambuco (PE)</option>
+                <option value="AL">Alagoas (AL)</option>
+                <option value="ES">Espírito Santo (ES)</option>
+                <option value="PR">Paraná (PR)</option>
+                <option value="RS">Rio Grande do Sul (RS)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        {/* 3. PAPEL, CONTATO E HOMOLOGAÇÃO */}
+        <div className="space-y-3 pt-2 border-t border-slate-100">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+            <Phone className="w-4 h-4 text-sky-600" />
+            <span>Papel, Contatos e Homologação Cadastral</span>
+          </div>
+
+          {/* Seleção do Papel do Usuário (Proprietário, Gerente, Atendente) */}
+          <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200 space-y-2">
+            <label className="block text-xs font-bold text-slate-700">
+              Perfil do Usuário Logado:
+            </label>
+            <div className="grid grid-cols-3 gap-1.5">
+              {(['proprietario', 'gerente', 'atendente'] as KioskUserRole[]).map((r) => {
+                const isSelected = userRole === r;
+                const p = ROLE_PERMISSIONS[r];
+                return (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setUserRole(r)}
+                    className={`p-2 rounded-xl border text-center transition-all cursor-pointer ${
+                      isSelected
+                        ? 'bg-slate-900 border-slate-900 text-white shadow-xs'
+                        : 'bg-white border-slate-200 text-slate-700 hover:border-slate-300'
+                    }`}
+                  >
+                    <span className="block text-xs font-bold capitalize">{p.label.split(' ')[0]}</span>
+                    <span className={`text-[9px] block mt-0.5 ${isSelected ? 'text-slate-300' : 'text-slate-400'}`}>
+                      {r === 'proprietario' ? 'Acesso total' : r === 'gerente' ? 'Operação e caixa' : 'Atendimento'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Nome do Responsável *
+              </label>
+              <input
+                type="text"
+                required
+                value={managerName}
+                onChange={(e) => setManagerName(e.target.value)}
+                placeholder="Ex: Marcelo Vasconcelos"
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Telefone Fixo / Balcão
+              </label>
+              <input
+                type="tel"
+                value={phone}
+                onChange={(e) => handlePhoneChange(e.target.value, setPhone)}
+                placeholder="(21) 3209-8800"
+                className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {/* WhatsApp com Badge de Estado */}
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-bold text-slate-700">
+                  WhatsApp do Responsável *
+                </label>
+                {phoneVerificationStatus === 'verificado' ? (
+                  <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full flex items-center gap-1">
+                    <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                    <span>Verificado</span>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setModalVerificationType('phone');
+                      setIsVerificationModalOpen(true);
+                    }}
+                    className="text-[10px] font-bold text-indigo-700 hover:text-indigo-800 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full flex items-center gap-1 cursor-pointer"
+                  >
+                    <ShieldAlert className="w-3 h-3 text-indigo-600" />
+                    <span>Verificar</span>
+                  </button>
+                )}
+              </div>
+              <input
+                type="tel"
+                required
+                value={whatsapp}
+                onChange={(e) => {
+                  handlePhoneChange(e.target.value, setWhatsapp);
+                  setPhoneVerificationStatus('pendente');
+                }}
+                placeholder="(21) 99812-4410"
+                className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            {/* E-mail com Badge de Estado */}
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-bold text-slate-700">
+                  E-mail do Responsável *
+                </label>
+                {emailVerificationStatus === 'verificado' ? (
+                  <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full flex items-center gap-1">
+                    <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                    <span>Verificado</span>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setModalVerificationType('email');
+                      setIsVerificationModalOpen(true);
+                    }}
+                    className="text-[10px] font-bold text-indigo-700 hover:text-indigo-800 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full flex items-center gap-1 cursor-pointer"
+                  >
+                    <ShieldAlert className="w-3 h-3 text-indigo-600" />
+                    <span>Verificar</span>
+                  </button>
+                )}
+              </div>
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  setEmailVerificationStatus('pendente');
+                }}
+                placeholder="financeiro@quiosque.com.br"
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+          </div>
+
+          {/* Card de Homologação Cadastral Jurídica do Estabelecimento */}
+          <div className="p-3 bg-amber-50 rounded-2xl border border-amber-200 text-xs space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-amber-950 flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4 text-amber-600" />
+                <span>Aprovação Cadastral do Estabelecimento</span>
+              </span>
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-200 text-amber-900">
+                {establishmentApprovalStatus === 'aprovado'
+                  ? 'Homologado'
+                  : establishmentApprovalStatus === 'em_analise_juridica'
+                  ? 'Em Análise Jurídica'
+                  : 'Pendente de Documentação'}
+              </span>
+            </div>
+            <p className="text-[10px] text-amber-900 leading-tight">
+              <strong>Regra de Compliance:</strong> O contato verificado confirma quem recebe comunicações, mas <strong>não libera automaticamente</strong> funcionalidades financeiras restritas (antecipação de recebíveis, alteração de conta bancária de repasse) até a conclusão da análise jurídica do estabelecimento.
+            </p>
+          </div>
+        </div>
+
+        {/* 4. QUANTIDADE DE GUARDA-SÓIS */}
+        <div className="space-y-2 pt-2 border-t border-slate-100">
+          <label className="block text-xs font-bold text-slate-800">
+            Quantidade de Guarda-Sóis na Areia *
+          </label>
+          <div className="flex items-center gap-3">
+            <input
+              type="number"
+              min="1"
+              max="200"
+              required
+              value={totalUmbrellas}
+              onChange={(e) => setTotalUmbrellas(Number(e.target.value))}
+              className="w-32 px-3 py-2 text-sm font-mono font-bold bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+            />
+            <span className="text-xs text-slate-500">
+              guarda-sóis ativos na faixa de areia
+            </span>
+          </div>
+        </div>
+
+        {/* Resumo do Contrato */}
+        <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200 text-xs space-y-1">
+          <div className="flex justify-between text-slate-600 text-[11px]">
+            <span>Período de Degustação:</span>
+            <span className="font-bold text-emerald-700">30 dias 100% gratuitos</span>
+          </div>
+          <div className="flex justify-between text-slate-600 text-[11px]">
+            <span>Taxa do App após 30 dias:</span>
+            <span className="font-bold text-slate-900">2,0% sobre produtos</span>
+          </div>
+          <div className="flex justify-between text-slate-600 text-[11px]">
+            <span>Taxa de Serviço 10% (Garçom):</span>
+            <span className="font-bold text-emerald-700">Isenta de comissão (100% do quiosque)</span>
+          </div>
+        </div>
+
+        {/* Botão de Envio */}
+        <button
+          type="submit"
+          className="w-full min-h-[50px] rounded-2xl bg-slate-900 hover:bg-slate-800 active:scale-[0.98] text-white text-sm font-bold flex items-center justify-center gap-2 shadow-md transition-all"
+        >
+          <Save className="w-4 h-4 text-amber-400" />
+          <span>
+            {formMode === 'current'
+              ? 'Salvar Alterações do Quiosque'
+              : 'Concluir Cadastro & Ativar 30 Dias Gratuitos'}
+          </span>
+        </button>
+      </form>
+
+      {/* Modal de Verificação para Quiosque */}
+      <ContactVerificationModal
+        isOpen={isVerificationModalOpen}
+        onClose={() => setIsVerificationModalOpen(false)}
+        targetType="quiosque_responsavel"
+        targetId={activeKiosk.id || activeKiosk.name}
+        initialPhone={whatsapp}
+        initialEmail={email}
+        verificationType={modalVerificationType}
+        onVerificationSuccess={(contactType, verifiedVal, proofToken) => {
+          if (contactType === 'phone') {
+            setPhoneVerificationStatus('verificado');
+            setWhatsapp(verifiedVal);
+            setPhoneProofToken(proofToken);
+            setToastMessage('Telefone do responsável verificado com sucesso!');
+          } else {
+            setEmailVerificationStatus('verificado');
+            setEmail(verifiedVal);
+            setEmailProofToken(proofToken);
+            setToastMessage('E-mail do responsável verificado com sucesso!');
+          }
+        }}
+      />
+    </div>
+  );
+};

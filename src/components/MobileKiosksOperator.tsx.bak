@@ -1,0 +1,548 @@
+import React, { useState, useEffect } from 'react';
+import {
+  Lock,
+  AlertOctagon,
+  Check,
+  Copy,
+  Receipt,
+  RotateCcw,
+  ShieldCheck,
+  ArrowLeft,
+  X,
+  FileText,
+  DollarSign,
+  TrendingUp,
+  CheckCircle2,
+  AlertTriangle,
+} from 'lucide-react';
+import {
+  KioskProfile,
+  MenuItem,
+  DailyClosingRecord,
+} from '../data/kiosksData';
+import {
+  getFinancialGateway,
+  financialManager,
+} from '../services/financialAdapter';
+
+// Modular single-screen components
+import { KioskDashboardScreen } from './kiosk/KioskDashboardScreen';
+import { KioskComandasListScreen } from './kiosk/KioskComandasListScreen';
+import { KioskComandaDetailsScreen } from './kiosk/KioskComandaDetailsScreen';
+import { KioskPedidosScreen } from './kiosk/KioskPedidosScreen';
+import { KioskFechamentosScreen } from './kiosk/KioskFechamentosScreen';
+import { KioskConferenciaWizard } from './kiosk/KioskConferenciaWizard';
+import { KioskComissoesDiarioScreen } from './kiosk/KioskComissoesDiarioScreen';
+import { KioskConfiguracoesScreen } from './kiosk/KioskConfiguracoesScreen';
+import { KioskNovoCadastroWizard } from './kiosk/KioskNovoCadastroWizard';
+import { KioskMenuManagementScreen } from './KioskMenuManagementScreen';
+
+export type KioskScreenState =
+  | 'painel'                  // 1. Painel inicial: resumo operacional e principais ações
+  | 'gerenciar_cardapio'      // 2. Gerenciamento manual de cardápio, fotos e produtos
+  | 'comandas'                // 3. Comandas abertas: lista compacta, com busca e acesso aos detalhes
+  | 'detalhes_comanda'        // 3. Detalhes da comanda: identificação do guarda-sol, itens e valores
+  | 'pedidos'                 // 4. Pedidos: acompanhamento e atualização dos pedidos
+  | 'fechamentos'             // 5. Solicitações de fechamento: alertas dos clientes que solicitaram encerramento
+  | 'conferencia'             // 6. Conferência de pagamento & 7. Confirmação do encerramento (fluxo em etapas)
+  | 'fechamento_diario'       // 8. Comissões e fechamento diário: resumo vendas, base 2%, comissão devida
+  | 'configuracoes'           // 9. Configurações: acesso separado das tarefas operacionais
+  | 'novo_cadastro'           // 10. Cadastramento Passo a Passo de um Novo Quiosque (Wizard)
+  | 'auditoria';              // 11. Auditoria e conciliação de gateways
+
+export interface MobileKiosksOperatorProps {
+  kiosks: KioskProfile[];
+  activeKiosk: KioskProfile;
+  onSelectKiosk: (kioskId: string) => void;
+  onConfirmUmbrella: (umbrellaNumber: number) => void;
+  onReleaseUmbrella?: (umbrellaNumber: number) => void;
+  onAcceptOrder: (orderId: string) => void;
+  onDenyOrder?: (orderId: string, reason?: string) => void;
+  onDeliverOrder: (orderId: string, verifiedCode?: string) => void;
+  onToggleMenuStock?: (menuItemId: string) => void;
+  onUpdateMonetization?: (
+    kioskId: string,
+    model: 'fixed' | 'percentage',
+    commissionPercentage: number,
+    monthlyGrowthPercent: number
+  ) => void;
+  onAcceptBillClosing?: (umbrellaNumber: number, attendantId: string) => void;
+  onFinalizeBillClosing?: (
+    umbrellaNumber: number,
+    posDetails: {
+      posAmountReceived: number;
+      subtotal: number;
+      posReconciled: boolean;
+      securityCardCharged: boolean;
+    }
+  ) => void;
+  onToggleAttendantAvailability?: (kioskId: string, attendantId: string) => void;
+  onDailyClosing?: (
+    kioskId: string,
+    action: 'encerrar_dia' | 'pagar_comissao' | 'simular_bloqueio_dia_seguinte' | 'desbloquear'
+  ) => void;
+  onCloseAllComandas?: () => void;
+  onUpdateKiosk?: (updated: KioskProfile) => void;
+  onRegisterNewKiosk?: (newKiosk: KioskProfile) => void;
+  onUpdateMenu?: (updatedMenu: MenuItem[]) => void;
+  onUpdateTotalUmbrellas?: (total: number) => void;
+  onPlaceMultipleSimulatedOrders?: () => void;
+  initialScreen?: KioskScreenState;
+}
+
+export const MobileKiosksOperator: React.FC<MobileKiosksOperatorProps> = ({
+  kiosks,
+  activeKiosk,
+  onSelectKiosk,
+  onConfirmUmbrella,
+  onReleaseUmbrella,
+  onAcceptOrder,
+  onDenyOrder,
+  onDeliverOrder,
+  onToggleMenuStock = () => {},
+  onUpdateMonetization,
+  onAcceptBillClosing,
+  onFinalizeBillClosing,
+  onToggleAttendantAvailability,
+  onDailyClosing = () => {},
+  onCloseAllComandas,
+  onUpdateKiosk = () => {},
+  onRegisterNewKiosk,
+  onUpdateMenu = () => {},
+  onUpdateTotalUmbrellas = () => {},
+  onPlaceMultipleSimulatedOrders,
+  initialScreen,
+}) => {
+  // Navigation State - One screen at a time
+  const [currentScreen, setCurrentScreen] = useState<KioskScreenState>(
+    initialScreen || 'painel'
+  );
+  const [screenHistory, setScreenHistory] = useState<KioskScreenState[]>([]);
+
+  useEffect(() => {
+    if (initialScreen) {
+      setCurrentScreen(initialScreen);
+    }
+  }, [initialScreen]);
+  
+  // State preserved across screens
+  const [selectedUmbrellaNumber, setSelectedUmbrellaNumber] = useState<number>(() => {
+    const firstOccupied = (activeKiosk?.umbrellas ?? []).find((u) => u.status !== 'Livre');
+    return firstOccupied ? firstOccupied.umbrellaNumber : 14;
+  });
+  const [pixCopied, setPixCopied] = useState<boolean>(false);
+  const [closingSuccessFeedback, setClosingSuccessFeedback] = useState<string | null>(null);
+
+  // Financial Gateway
+  const gateway = getFinancialGateway();
+  const reconciliationSummary = gateway.generateDailyReconciliation(activeKiosk.id);
+  const availableGateways = financialManager.listAvailableGateways();
+
+  const dailyClosing: DailyClosingRecord = activeKiosk.dailyClosing || {
+    date: new Date().toLocaleDateString('pt-BR'),
+    daySalesSubtotal: 2450.0,
+    dayTipsCollected: 245.0,
+    commissionPercentage: activeKiosk.commissionPercentage || 2.0,
+    commissionDue: 2450.0 * ((activeKiosk.commissionPercentage || 2.0) / 100),
+    status: 'aberto',
+    isAccessBlockedNextDay: false,
+  };
+
+  const isBlocked = Boolean(
+    dailyClosing.isAccessBlockedNextDay || dailyClosing.status === 'bloqueado_inadimplente'
+  );
+
+  // Explicit Screen Navigation
+  const navigateTo = (screen: KioskScreenState) => {
+    setScreenHistory((prev) => [...prev, currentScreen]);
+    setCurrentScreen(screen);
+  };
+
+  const goBack = () => {
+    if (screenHistory.length > 0) {
+      const prev = screenHistory[screenHistory.length - 1];
+      setScreenHistory((h) => h.slice(0, -1));
+      setCurrentScreen(prev);
+    } else {
+      setCurrentScreen('painel');
+    }
+  };
+
+  const handleCopyPix = () => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      navigator.clipboard.writeText('financeiro@praiapay.com.br');
+    }
+    setPixCopied(true);
+    setTimeout(() => setPixCopied(false), 2500);
+  };
+
+  // Handle Bill Closing Completion from Wizard
+  const handleCompleteClosing = (
+    umbrellaNum: number,
+    posDetails: {
+      posAmountReceived: number;
+      subtotal: number;
+      posReconciled: boolean;
+      securityCardCharged: boolean;
+    }
+  ) => {
+    if (onFinalizeBillClosing) {
+      onFinalizeBillClosing(umbrellaNum, posDetails);
+    }
+
+    setClosingSuccessFeedback(
+      `Comanda do Guarda-Sol #${umbrellaNum} encerrada com sucesso! Recebidos R$ ${posDetails.posAmountReceived
+        .toFixed(2)
+        .replace('.', ',')}. Mesa liberada.`
+    );
+    setTimeout(() => setClosingSuccessFeedback(null), 4000);
+    setCurrentScreen('painel');
+    setScreenHistory([]);
+  };
+
+  // =========================================================================
+  // TELA DE BLOQUEIO DO QUIOSQUE (SE COMISSÃO DIÁRIA ESTIVER INADIMPLENTE)
+  // =========================================================================
+  if (isBlocked) {
+    return (
+      <div className="w-full h-full flex flex-col justify-between p-4 bg-red-950 text-white select-none overflow-hidden">
+        <div className="space-y-4 my-auto">
+          <div className="w-14 h-14 rounded-2xl bg-red-600/30 border border-red-500 flex items-center justify-center text-red-400 mx-auto">
+            <Lock className="w-7 h-7" />
+          </div>
+
+          <div className="text-center space-y-1">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-red-900/80 text-red-200 text-[10px] font-bold uppercase tracking-wider border border-red-700">
+              <AlertOctagon className="w-3.5 h-3.5" />
+              Acesso Bloqueado no Dia Seguinte
+            </span>
+            <h1 className="text-base font-bold text-white pt-1">
+              Comissão Diária Pendente de Transferência
+            </h1>
+            <p className="text-xs text-red-200 leading-relaxed max-w-sm mx-auto">
+              As atividades do dia anterior do <strong>{activeKiosk.name}</strong> foram encerradas sem a confirmação da comissão de 2% devida.
+            </p>
+          </div>
+
+          <div className="p-3 bg-red-900/40 rounded-2xl border border-red-700/80 space-y-1.5 text-xs">
+            <div className="flex justify-between text-red-200">
+              <span>Faturamento Total do Quiosque:</span>
+              <span className="font-mono font-bold text-white">
+                R$ {dailyClosing.daySalesSubtotal.toFixed(2).replace('.', ',')}
+              </span>
+            </div>
+            <div className="flex justify-between text-red-200">
+              <span>Taxa de Comissão:</span>
+              <span className="font-mono font-bold text-white">
+                {dailyClosing.commissionPercentage.toFixed(1)}%
+              </span>
+            </div>
+            <div className="pt-2 border-t border-red-700/60 flex justify-between items-center">
+              <span className="font-bold text-white">Comissão Devida:</span>
+              <span className="font-mono font-black text-amber-300 text-base">
+                R$ {dailyClosing.commissionDue.toFixed(2).replace('.', ',')}
+              </span>
+            </div>
+          </div>
+
+          {/* Pix Box */}
+          <div className="p-3 bg-slate-900/90 rounded-2xl border border-slate-800 space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-slate-300 font-semibold">Chave Pix:</span>
+              <span className="text-[10px] text-amber-400 font-bold uppercase">Liberação Imediata</span>
+            </div>
+            <div className="p-2 bg-slate-950 rounded-xl border border-slate-800 flex items-center justify-between font-mono text-xs">
+              <span className="text-white select-all text-[11px]">financeiro@praiapay.com.br</span>
+              <button
+                type="button"
+                onClick={handleCopyPix}
+                className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-bold flex items-center gap-1"
+              >
+                {pixCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{pixCopied ? 'Copiado!' : 'Copiar'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => onDailyClosing(activeKiosk.id, 'desbloquear')}
+          className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-lg active:scale-95"
+        >
+          <CheckCircle2 className="w-4 h-4" />
+          <span>Confirmar Transferência Pix & Desbloquear</span>
+        </button>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // RENDERIZAÇÃO DE UMA TELA POR VEZ (SISTEMA DE NAVEGAÇÃO ENTRE ETAPAS)
+  // =========================================================================
+  return (
+    <div className="w-full h-full flex flex-col justify-between overflow-hidden bg-slate-50 text-slate-900 select-none">
+      {/* Toast de Sucesso ao Encerrar Comanda */}
+      {closingSuccessFeedback && (
+        <div className="absolute top-2 left-3 right-3 z-30 p-2.5 bg-emerald-600 text-white rounded-xl shadow-lg border border-emerald-400 text-xs font-bold flex items-center justify-between gap-2 animate-fade-in">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{closingSuccessFeedback}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setClosingSuccessFeedback(null)}
+            className="p-1 text-emerald-200 hover:text-white"
+            aria-label="Fechar mensagem"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* 1. TELA: PAINEL INICIAL (DASHBOARD) */}
+      {currentScreen === 'painel' && (
+        <KioskDashboardScreen
+          activeKiosk={activeKiosk}
+          onNavigate={(screen) => navigateTo(screen as KioskScreenState)}
+          onSelectUmbrella={(num) => {
+            setSelectedUmbrellaNumber(num);
+            navigateTo('detalhes_comanda');
+          }}
+          onCloseAllComandas={onCloseAllComandas}
+          onPlaceMultipleSimulatedOrders={onPlaceMultipleSimulatedOrders}
+        />
+      )}
+
+      {/* 2. TELA: COMANDAS ABERTAS (LISTA COMPACTA, BUSCA E FILTROS) */}
+      {currentScreen === 'comandas' && (
+        <KioskComandasListScreen
+          activeKiosk={activeKiosk}
+          onBack={goBack}
+          onSelectUmbrellaDetails={(num) => {
+            setSelectedUmbrellaNumber(num);
+            navigateTo('detalhes_comanda');
+          }}
+        />
+      )}
+
+      {/* 3. TELA: DETALHES DA COMANDA (ITENS, VALORES E ENCERRAMENTO) */}
+      {currentScreen === 'detalhes_comanda' && (
+        <KioskComandaDetailsScreen
+          umbrellaNumber={selectedUmbrellaNumber}
+          activeKiosk={activeKiosk}
+          onBack={goBack}
+          onStartConferencia={(num) => {
+            setSelectedUmbrellaNumber(num);
+            navigateTo('conferencia');
+          }}
+          onAcceptClosing={(num, attendantId) => {
+            if (onAcceptBillClosing) {
+              onAcceptBillClosing(num, attendantId);
+            }
+          }}
+          onReleaseUmbrella={onReleaseUmbrella}
+        />
+      )}
+
+      {/* 4. TELA: PEDIDOS DA COZINHA (ORDEM DE CHEGADA, ACEITAR, NEGAR E ENTREGAR) */}
+      {currentScreen === 'pedidos' && (
+        <KioskPedidosScreen
+          activeKiosk={activeKiosk}
+          onBack={goBack}
+          onAcceptOrder={onAcceptOrder}
+          onDenyOrder={onDenyOrder}
+          onDeliverOrder={onDeliverOrder}
+        />
+      )}
+
+      {/* 5. TELA: SOLICITAÇÕES DE FECHAMENTO (ALERTAS DA AREIA) */}
+      {currentScreen === 'fechamentos' && (
+        <KioskFechamentosScreen
+          activeKiosk={activeKiosk}
+          onBack={goBack}
+          onAcceptClosing={(num, attendantId) => {
+            if (onAcceptBillClosing) {
+              onAcceptBillClosing(num, attendantId);
+            }
+          }}
+          onStartConferencia={(num) => {
+            setSelectedUmbrellaNumber(num);
+            navigateTo('conferencia');
+          }}
+        />
+      )}
+
+      {/* 6 & 7. TELA: CONFERÊNCIA DE PAGAMENTO & CONFIRMAÇÃO DO ENCERRAMENTO */}
+      {currentScreen === 'conferencia' && (
+        <KioskConferenciaWizard
+          umbrellaNumber={selectedUmbrellaNumber}
+          activeKiosk={activeKiosk}
+          onCancel={goBack}
+          onComplete={handleCompleteClosing}
+        />
+      )}
+
+      {/* 8. TELA: COMISSÕES E FECHAMENTO DIÁRIO (BASE 2%, PIX E CONCILIAÇÃO) */}
+      {currentScreen === 'fechamento_diario' && (
+        <KioskComissoesDiarioScreen
+          activeKiosk={activeKiosk}
+          onBack={goBack}
+          onDailyClosing={onDailyClosing}
+          onOpenAuditReport={() => navigateTo('auditoria')}
+        />
+      )}
+
+      {/* 9. TELA: CONFIGURAÇÕES (CARDÁPIO, GUARDA-SÓIS, CADASTRO, ATENDENTES) */}
+      {currentScreen === 'configuracoes' && (
+        <KioskConfiguracoesScreen
+          kiosks={kiosks}
+          activeKiosk={activeKiosk}
+          onBack={goBack}
+          onSelectKiosk={onSelectKiosk}
+          onUpdateKiosk={onUpdateKiosk}
+          onRegisterNewKiosk={onRegisterNewKiosk}
+          onUpdateMenu={onUpdateMenu}
+          onUpdateTotalUmbrellas={onUpdateTotalUmbrellas}
+          onToggleMenuStock={onToggleMenuStock}
+          onToggleAttendantAvailability={(attId) =>
+            onToggleAttendantAvailability?.(activeKiosk.id, attId)
+          }
+          onSelectUmbrella={(num) => {
+            setSelectedUmbrellaNumber(num);
+            navigateTo('detalhes_comanda');
+          }}
+        />
+      )}
+
+      {/* 10. TELA: CADASTRAMENTO PASSO A PASSO DE UM NOVO QUIOSQUE (WIZARD DE 5 ETAPAS + CONCLUSÃO) */}
+      {currentScreen === 'novo_cadastro' && (
+        <KioskNovoCadastroWizard
+          activeKiosk={activeKiosk}
+          onCancel={goBack}
+          onSuccess={(newKiosk) => {
+            if (onRegisterNewKiosk) {
+              onRegisterNewKiosk(newKiosk);
+            }
+            onSelectKiosk(newKiosk.id);
+            setClosingSuccessFeedback(
+              `Quiosque "${newKiosk.name}" cadastrado com sucesso e ativado com 30 dias gratuitos!`
+            );
+            setTimeout(() => setClosingSuccessFeedback(null), 5000);
+            setCurrentScreen('painel');
+            setScreenHistory([]);
+          }}
+        />
+      )}
+
+      {/* 11. TELA: GERENCIAR CARDÁPIO (PRODUTOS, FOTOS REAIS, PREÇOS, CATEGORIAS, ESTOQUE) */}
+      {currentScreen === 'gerenciar_cardapio' && (
+        <div className="w-full h-full flex flex-col justify-between overflow-hidden bg-slate-50">
+          <div className="p-3 bg-white border-b border-slate-200 flex items-center justify-between shrink-0">
+            <button
+              type="button"
+              onClick={goBack}
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 active:scale-95 cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Painel</span>
+            </button>
+            <span className="text-xs font-black text-slate-900">Gerenciar Cardápio</span>
+            <div className="w-12" />
+          </div>
+          <div className="flex-1 overflow-y-auto no-scrollbar p-3">
+            <KioskMenuManagementScreen
+              activeKiosk={activeKiosk}
+              onUpdateMenu={onUpdateMenu}
+              onToggleStock={onToggleMenuStock}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* 11. TELA: AUDITORIA FINANCEIRA & GATEWAYS */}
+      {currentScreen === 'auditoria' && (
+        <div className="w-full h-full flex flex-col justify-between p-3 sm:p-4 bg-slate-900 text-white overflow-hidden select-none">
+          <div className="shrink-0 space-y-1">
+            <div className="flex items-center justify-between">
+              <button
+                type="button"
+                onClick={goBack}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-300"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Voltar</span>
+              </button>
+              <span className="text-xs font-black text-sky-400">Auditoria & Gateways</span>
+              <div className="w-12" />
+            </div>
+            <p className="text-[10px] text-slate-400">
+              Conciliação independente das maquininhas físicas e base de cálculo de 2%
+            </p>
+          </div>
+
+          <div className="flex-1 my-2 overflow-y-auto no-scrollbar space-y-2 text-xs">
+            <div className="p-3 bg-slate-800 rounded-xl space-y-1.5">
+              <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">
+                Gateway Ativo:
+              </span>
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-white text-sm">
+                  {gateway.providerName}
+                </span>
+                <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-bold">
+                  Conectado
+                </span>
+              </div>
+              <p className="text-[10px] text-slate-400">
+                Operando em contingência e reconciliação diária de recebíveis.
+              </p>
+            </div>
+
+            <div className="p-3 bg-slate-800/80 rounded-xl space-y-2">
+              <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">
+                Total Conciliado Hoje:
+              </span>
+              <div className="flex justify-between items-center">
+                <span className="text-slate-300">Vendas Registradas:</span>
+                <span className="font-mono font-bold text-white">
+                  R$ {reconciliationSummary.totalGrossRevenue.toFixed(2).replace('.', ',')}
+                </span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-slate-300">Comissão PraiaPay (2%):</span>
+                <span className="font-mono font-bold text-emerald-400">
+                  R$ {reconciliationSummary.totalCommissionDue.toFixed(2).replace('.', ',')}
+                </span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-slate-300">Divergências Identificadas:</span>
+                <span className="font-mono font-bold text-sky-300">0 (Nenhuma)</span>
+              </div>
+            </div>
+
+            <div className="p-3 bg-slate-950 rounded-xl border border-slate-800 space-y-1 text-[11px]">
+              <span className="text-amber-400 font-bold flex items-center gap-1">
+                <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
+                Regra Legal do Contrato:
+              </span>
+              <p className="text-slate-400 text-[10px] leading-relaxed">
+                A maquininha utilizada na areia pertence ao quiosque. A comissão de 2% do aplicativo incide exclusivamente sobre o total de produtos consumidos, sendo a taxa de serviço (10%) repassada 100% aos garçons, sem qualquer retenção.
+              </p>
+            </div>
+          </div>
+
+          <div className="shrink-0 pt-2 border-t border-slate-800">
+            <button
+              type="button"
+              onClick={goBack}
+              className="w-full min-h-[42px] py-2 px-3 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <span>Concluir</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

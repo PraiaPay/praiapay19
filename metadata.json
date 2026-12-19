@@ -1,0 +1,11 @@
+{
+  "name": "PraiaPay",
+  "description": "Peça comida na praia via QR Code com pedidos por voz, divisão de conta e pagamentos seguros.",
+  "requestFramePermissions": [
+    "microphone",
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,956 @@
+/**
+ * PRAIAPAY — Cliente HTTP Oficial para API de Operações Centralizadas (/api/*)
+ * 
+ * Centraliza a comunicação dos apps Cliente e Quiosque com o backend:
+ * - Cardápio e disponibilidade de estoque
+ * - Abertura e consulta de comandas com tokens assinados (HMAC-SHA256)
+ * - Fila de pedidos com isolamento estrito de cliente e operador
+ * - PIN de entrega na areia e conciliação de fechamento
+ * 
+ * Regras:
+ * 1. Tratamento seguro de falhas de rede, timeouts e respostas inválidas.
+ * 2. Zero exposição de segredos ou tokens sensíveis nos logs.
+ * 3. Utiliza URLs relativas (/api/...) compativel com o proxy Vite e produção.
+ */
+
+import {
+  KioskProfile,
+  MenuItem,
+  OrderItemEntry,
+  UmbrellaSession,
+} from '../data/kiosksData';
+
+export interface ApiResult<T> {
+  success: boolean;
+  data?: T;
+  errorMessage?: string;
+  statusCode?: number;
+}
+
+export class OperationsApiClient {
+  private readonly baseUrl: string;
+  private readonly timeoutMs: number;
+  private operatorTokens = new Map<string, string>();
+  private comandaTokens = new Map<string, string>();
+
+  constructor(baseUrl = '/api', timeoutMs = 8000) {
+    this.baseUrl = baseUrl.replace(/\/$/, '');
+    this.timeoutMs = timeoutMs;
+  }
+
+  // ==========================================================================
+  // GESTÃO DE SESSÕES E TOKENS CRIPTOGRÁFICOS
+  // ==========================================================================
+
+  setOperatorToken(kioskId: string, token: string) {
+    this.operatorTokens.set(kioskId, token);
+    if (typeof window !== 'undefined') {
+      try {
+        sessionStorage.setItem(`praiapay_op_token_${kioskId}`, token);
+      } catch {}
+    }
+  }
+
+  getOperatorToken(kioskId: string): string | null {
+    if (this.operatorTokens.has(kioskId)) {
+      return this.operatorTokens.get(kioskId)!;
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        const stored = sessionStorage.getItem(`praiapay_op_token_${kioskId}`);
+        if (stored) {
+          this.operatorTokens.set(kioskId, stored);
+          return stored;
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  setComandaToken(kioskId: string, umbrellaNumber: number, token: string) {
+    const key = `${kioskId}:${umbrellaNumber}`;
+    this.comandaTokens.set(key, token);
+    if (typeof window !== 'undefined') {
+      try {
+        sessionStorage.setItem(`praiapay_comanda_token_${key}`, token);
+      } catch {}
+    }
+  }
+
+  getComandaToken(kioskId: string, umbrellaNumber: number): string | null {
+    const key = `${kioskId}:${umbrellaNumber}`;
+    if (this.comandaTokens.has(key)) {
+      return this.comandaTokens.get(key)!;
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        const stored = sessionStorage.getItem(`praiapay_comanda_token_${key}`);
+        if (stored) {
+          this.comandaTokens.set(key, stored);
+          return stored;
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  /**
+   * Autentica o operador com credenciais válidas e armazena o token assinado
+   */
+  async loginOperator(credentials: {
+    username: string;
+    password: string;
+    kioskId?: string;
+  }): Promise<ApiResult<{ operatorToken: string; role: string; operatorName: string }>> {
+    const res = await this.request<{
+      success: boolean;
+      operatorToken: string;
+      kioskId: string;
+      role: string;
+      operatorName: string;
+    }>('/auth/operator/session', {
+      method: 'POST',
+      body: JSON.stringify(credentials),
+    });
+    if (res.success && res.data?.operatorToken) {
+      this.setOperatorToken(res.data.kioskId, res.data.operatorToken);
+      return {
+        success: true,
+        data: {
+          operatorToken: res.data.operatorToken,
+          role: res.data.role,
+          operatorName: res.data.operatorName,
+        },
+      };
+    }
+    return { success: false, errorMessage: res.errorMessage || 'Falha ao autenticar operador.' };
+  }
+
+  /**
+   * Obtém a sessão de operador do quiosque utilizando token armazenado em sessão
+   */
+  async bootstrapOperatorSession(kioskId: string): Promise<ApiResult<{ operatorToken: string }>> {
+    const existing = this.getOperatorToken(kioskId);
+    if (existing) {
+      return { success: true, data: { operatorToken: existing } };
+    }
+
+    return {
+      success: false,
+      errorMessage: 'Credenciais de operador necessárias. Faça login com usuário e senha do quiosque.',
+    };
+  }
+
+  /**
+   * Executa requisição HTTP segura com timeout e tratamento de erros
+   */
+  private async request<T>(
+    endpoint: string,
+    options: RequestInit = {}
+  ): Promise<ApiResult<T>> {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      ...(options.headers as Record<string, string>),
+    };
+
+    try {
+      const url = `${this.baseUrl}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
+      const response = await fetch(url, {
+        ...options,
+        headers,
+        signal: controller.signal,
+      });
+
+      clearTimeout(timeoutId);
+
+      let json: any = null;
+      try {
+        json = await response.json();
+      } catch {
+        json = null;
+      }
+
+      if (!response.ok) {
+        const errorMsg =
+          json?.errorMessage ||
+          json?.message ||
+          `Erro HTTP ${response.status}: ${response.statusText}`;
+        return {
+          success: false,
+          errorMessage: errorMsg,
+          statusCode: response.status,
+        };
+      }
+
+      return {
+        success: true,
+        data: json as T,
+        statusCode: response.status,
+      };
+    } catch (err: unknown) {
+      clearTimeout(timeoutId);
+      if (err instanceof Error) {
+        if (err.name === 'AbortError') {
+          return {
+            success: false,
+            errorMessage: 'Tempo limite esgotado ao contatar o servidor.',
+            statusCode: 408,
+          };
+        }
+        return {
+          success: false,
+          errorMessage: `Falha de conexão com o servidor: ${err.message}`,
+          statusCode: 0,
+        };
+      }
+      return {
+        success: false,
+        errorMessage: 'Erro desconhecido na comunicação com o servidor.',
+        statusCode: 0,
+      };
+    }
+  }
+
+  // ==========================================================================
+  // QUIOSQUES E CARDÁPIOS
+  // ==========================================================================
+
+  async getKiosks(): Promise<ApiResult<KioskProfile[]>> {
+    const res = await this.request<{ success: boolean; kiosks: KioskProfile[] }>('/kiosks');
+    if (!res.success || !res.data?.kiosks) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao buscar quiosques.',
+      };
+    }
+    return { success: true, data: res.data.kiosks };
+  }
+
+  async createKiosk(kiosk: KioskProfile): Promise<ApiResult<KioskProfile>> {
+    const res = await this.request<{ success: boolean; kiosk: KioskProfile }>('/kiosks', {
+      method: 'POST',
+      body: JSON.stringify(kiosk),
+    });
+    if (!res.success || !res.data?.kiosk) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao registrar quiosque.',
+      };
+    }
+    return { success: true, data: res.data.kiosk };
+  }
+
+  async getKiosk(kioskId: string): Promise<ApiResult<KioskProfile>> {
+    let opToken = this.getOperatorToken(kioskId);
+    const headers: Record<string, string> = {};
+    if (opToken) headers['Authorization'] = `Bearer ${opToken}`;
+
+    const res = await this.request<{ success: boolean; kiosk: KioskProfile }>(
+      `/kiosks/${encodeURIComponent(kioskId)}`,
+      { headers }
+    );
+    if (!res.success || !res.data?.kiosk) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Quiosque não encontrado.',
+        statusCode: res.statusCode,
+      };
+    }
+    return { success: true, data: res.data.kiosk };
+  }
+
+  async getMenu(kioskId: string): Promise<ApiResult<MenuItem[]>> {
+    const res = await this.request<{ success: boolean; menu: MenuItem[] }>(
+      `/kiosks/${encodeURIComponent(kioskId)}/menu`
+    );
+    if (!res.success || !res.data?.menu) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao buscar cardápio.',
+      };
+    }
+    return { success: true, data: res.data.menu };
+  }
+
+  async updateMenuItemStock(
+    kioskId: string,
+    itemId: string,
+    inStock: boolean,
+    stockQuantity?: number
+  ): Promise<ApiResult<{ message: string }>> {
+    let opToken = this.getOperatorToken(kioskId);
+    if (!opToken) {
+      const boot = await this.bootstrapOperatorSession(kioskId);
+      if (boot.success && boot.data?.operatorToken) opToken = boot.data.operatorToken;
+    }
+
+    const headers: Record<string, string> = {};
+    if (opToken) headers['Authorization'] = `Bearer ${opToken}`;
+
+    return this.request<{ message: string }>(
+      `/kiosks/${encodeURIComponent(kioskId)}/menu/${encodeURIComponent(itemId)}/stock`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ inStock, stockQuantity }),
+      }
+    );
+  }
+
+  async addMenuItem(
+    kioskId: string,
+    item: {
+      name: string;
+      category: string;
+      description?: string;
+      price: number;
+      prepTimeMinutes?: number;
+      inStock?: boolean;
+      stockQuantity?: number | null;
+      imageUrl?: string;
+      servingInfo?: string;
+      voiceKeywords?: string[];
+    }
+  ): Promise<ApiResult<MenuItem>> {
+    let opToken = this.getOperatorToken(kioskId);
+    if (!opToken) {
+      const boot = await this.bootstrapOperatorSession(kioskId);
+      if (boot.success && boot.data?.operatorToken) opToken = boot.data.operatorToken;
+    }
+
+    const headers: Record<string, string> = {};
+    if (opToken) headers['Authorization'] = `Bearer ${opToken}`;
+
+    const res = await this.request<{ success: boolean; item: MenuItem }>(
+      `/kiosks/${encodeURIComponent(kioskId)}/menu`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(item),
+      }
+    );
+    if (!res.success || !res.data?.item) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao cadastrar produto.',
+      };
+    }
+    return { success: true, data: res.data.item };
+  }
+
+  async updateMenuItem(
+    kioskId: string,
+    itemId: string,
+    updates: Partial<MenuItem>
+  ): Promise<ApiResult<MenuItem>> {
+    let opToken = this.getOperatorToken(kioskId);
+    if (!opToken) {
+      const boot = await this.bootstrapOperatorSession(kioskId);
+      if (boot.success && boot.data?.operatorToken) opToken = boot.data.operatorToken;
+    }
+
+    const headers: Record<string, string> = {};
+    if (opToken) headers['Authorization'] = `Bearer ${opToken}`;
+
+    const res = await this.request<{ success: boolean; item: MenuItem }>(
+      `/kiosks/${encodeURIComponent(kioskId)}/menu/${encodeURIComponent(itemId)}`,
+      {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify(updates),
+      }
+    );
+    if (!res.success || !res.data?.item) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao atualizar produto.',
+      };
+    }
+    return { success: true, data: res.data.item };
+  }
+
+  async deleteMenuItem(
+    kioskId: string,
+    itemId: string
+  ): Promise<ApiResult<{ success: boolean; message: string }>> {
+    let opToken = this.getOperatorToken(kioskId);
+    if (!opToken) {
+      const boot = await this.bootstrapOperatorSession(kioskId);
+      if (boot.success && boot.data?.operatorToken) opToken = boot.data.operatorToken;
+    }
+
+    const headers: Record<string, string> = {};
+    if (opToken) headers['Authorization'] = `Bearer ${opToken}`;
+
+    return this.request<{ success: boolean; message: string }>(
+      `/kiosks/${encodeURIComponent(kioskId)}/menu/${encodeURIComponent(itemId)}`,
+      {
+        method: 'DELETE',
+        headers,
+      }
+    );
+  }
+
+  async uploadProductImage(
+    kioskId: string,
+    imageData: string,
+    mimeType?: string
+  ): Promise<ApiResult<{ imageUrl: string; imageId: string }>> {
+    let opToken = this.getOperatorToken(kioskId);
+    if (!opToken) {
+      const boot = await this.bootstrapOperatorSession(kioskId);
+      if (boot.success && boot.data?.operatorToken) opToken = boot.data.operatorToken;
+    }
+
+    const headers: Record<string, string> = {};
+    if (opToken) headers['Authorization'] = `Bearer ${opToken}`;
+
+    return this.request<{ success: boolean; imageUrl: string; imageId: string }>(
+      `/kiosks/${encodeURIComponent(kioskId)}/menu/upload-image`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ imageData, mimeType }),
+      }
+    );
+  }
+
+  // ==========================================================================
+  // GUARDA-SÓIS E COMANDAS
+  // ==========================================================================
+
+  async getUmbrellas(kioskId: string): Promise<ApiResult<UmbrellaSession[]>> {
+    let opToken = this.getOperatorToken(kioskId);
+    if (!opToken) {
+      const boot = await this.bootstrapOperatorSession(kioskId);
+      if (boot.success && boot.data?.operatorToken) opToken = boot.data.operatorToken;
+    }
+
+    const headers: Record<string, string> = {};
+    if (opToken) headers['Authorization'] = `Bearer ${opToken}`;
+
+    const res = await this.request<{ success: boolean; umbrellas: UmbrellaSession[] }>(
+      `/kiosks/${encodeURIComponent(kioskId)}/umbrellas`,
+      { headers }
+    );
+    if (!res.success || !res.data?.umbrellas) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao buscar guarda-sóis.',
+      };
+    }
+    return { success: true, data: res.data.umbrellas };
+  }
+
+  async getUmbrella(
+    kioskId: string,
+    umbrellaNumber: number
+  ): Promise<ApiResult<UmbrellaSession>> {
+    const token = this.getOperatorToken(kioskId) || this.getComandaToken(kioskId, umbrellaNumber);
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{ success: boolean; umbrella: UmbrellaSession }>(
+      `/kiosks/${encodeURIComponent(kioskId)}/umbrellas/${umbrellaNumber}`,
+      { headers }
+    );
+    if (!res.success || !res.data?.umbrella) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Guarda-sol não encontrado.',
+        statusCode: res.statusCode,
+      };
+    }
+    return { success: true, data: res.data.umbrella };
+  }
+
+  async checkinComanda(data: {
+    kioskId: string;
+    umbrellaNumber: number;
+    customerName: string;
+    customerPhone: string;
+    securityCode?: string;
+    peopleCount?: number;
+    limitMode?: 'total' | 'per_person';
+    spendingLimit?: number;
+    cardBrand?: string;
+    cardLast4?: string;
+    customerPhoneProof?: any;
+    customerEmail?: string;
+    customerEmailProof?: any;
+  }): Promise<ApiResult<UmbrellaSession>> {
+    const res = await this.request<{
+      success: boolean;
+      umbrella: UmbrellaSession;
+      comandaToken?: string;
+    }>(
+      '/comandas/checkin',
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+      }
+    );
+    if (!res.success || !res.data?.umbrella) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao abrir comanda.',
+        statusCode: res.statusCode,
+      };
+    }
+
+    if (res.data.comandaToken) {
+      this.setComandaToken(data.kioskId, data.umbrellaNumber, res.data.comandaToken);
+    }
+
+    return { success: true, data: res.data.umbrella };
+  }
+
+  // ==========================================================================
+  // FILA CENTRAL DE PEDIDOS
+  // ==========================================================================
+
+  async getOrders(
+    kioskId: string,
+    options?: { since?: number; umbrellaNumber?: number }
+  ): Promise<ApiResult<{ orders: OrderItemEntry[]; serverTime: number }>> {
+    const params = new URLSearchParams();
+    params.set('kioskId', kioskId);
+    if (options?.since) params.set('since', String(options.since));
+    if (options?.umbrellaNumber) params.set('umbrellaNumber', String(options.umbrellaNumber));
+
+    let token = this.getOperatorToken(kioskId);
+    if (!token && options?.umbrellaNumber) {
+      token = this.getComandaToken(kioskId, options.umbrellaNumber);
+    }
+    if (!token) {
+      const boot = await this.bootstrapOperatorSession(kioskId);
+      if (boot.success && boot.data?.operatorToken) token = boot.data.operatorToken;
+    }
+
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{
+      success: boolean;
+      orders: OrderItemEntry[];
+      serverTime: number;
+    }>(`/orders?${params.toString()}`, { headers });
+
+    if (!res.success || !res.data?.orders) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao consultar pedidos.',
+      };
+    }
+    return {
+      success: true,
+      data: { orders: res.data.orders, serverTime: res.data.serverTime || Date.now() },
+    };
+  }
+
+  async placeOrder(data: {
+    kioskId: string;
+    umbrellaNumber: number;
+    menuItemId: string;
+    quantity: number;
+    notes?: string;
+    orderedVia: 'Voz' | 'Teclado';
+    clientRequestId?: string;
+  }): Promise<ApiResult<{ order: OrderItemEntry; isDuplicate: boolean }>> {
+    const token = this.getComandaToken(data.kioskId, data.umbrellaNumber) ||
+                  this.getOperatorToken(data.kioskId);
+
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{
+      success: boolean;
+      order: OrderItemEntry;
+      isDuplicate: boolean;
+    }>('/orders', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(data),
+    });
+
+    if (!res.success || !res.data?.order) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao registrar pedido.',
+        statusCode: res.statusCode,
+      };
+    }
+
+    return {
+      success: true,
+      data: { order: res.data.order, isDuplicate: res.data.isDuplicate },
+    };
+  }
+
+  async updateOrderStatus(params: {
+    kioskId: string;
+    orderId: string;
+    newStatus: OrderItemEntry['status'];
+    deniedReason?: string;
+  }): Promise<ApiResult<OrderItemEntry>> {
+    let opToken = this.getOperatorToken(params.kioskId);
+    if (!opToken) {
+      const boot = await this.bootstrapOperatorSession(params.kioskId);
+      if (boot.success && boot.data?.operatorToken) opToken = boot.data.operatorToken;
+    }
+
+    const headers: Record<string, string> = {};
+    if (opToken) headers['Authorization'] = `Bearer ${opToken}`;
+
+    const res = await this.request<{ success: boolean; order: OrderItemEntry }>(
+      `/orders/${encodeURIComponent(params.orderId)}/status`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({
+          kioskId: params.kioskId,
+          newStatus: params.newStatus,
+          deniedReason: params.deniedReason,
+        }),
+      }
+    );
+
+    if (!res.success || !res.data?.order) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao atualizar status do pedido.',
+        statusCode: res.statusCode,
+      };
+    }
+    return { success: true, data: res.data.order };
+  }
+
+  async deliverOrder(params: {
+    kioskId: string;
+    orderId: string;
+    securityCode: string;
+  }): Promise<ApiResult<OrderItemEntry>> {
+    let opToken = this.getOperatorToken(params.kioskId);
+    if (!opToken) {
+      const boot = await this.bootstrapOperatorSession(params.kioskId);
+      if (boot.success && boot.data?.operatorToken) opToken = boot.data.operatorToken;
+    }
+
+    const headers: Record<string, string> = {};
+    if (opToken) headers['Authorization'] = `Bearer ${opToken}`;
+
+    const res = await this.request<{ success: boolean; order: OrderItemEntry }>(
+      `/orders/${encodeURIComponent(params.orderId)}/deliver`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          kioskId: params.kioskId,
+          securityCode: params.securityCode,
+        }),
+      }
+    );
+
+    if (!res.success || !res.data?.order) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao entregar pedido.',
+        statusCode: res.statusCode,
+      };
+    }
+    return { success: true, data: res.data.order };
+  }
+
+  // ==========================================================================
+  // FECHAMENTO E CONCILIAÇÃO DE COMANDAS
+  // ==========================================================================
+
+  async requestBillClosing(data: {
+    kioskId: string;
+    umbrellaNumber: number;
+    peopleCount: number;
+    tipIncluded: boolean;
+    paymentMethod: 'card_100' | 'hybrid' | 'cash_attempt';
+    cashPct?: number;
+  }): Promise<ApiResult<UmbrellaSession>> {
+    const token = this.getComandaToken(data.kioskId, data.umbrellaNumber) ||
+                  this.getOperatorToken(data.kioskId);
+
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{ success: boolean; umbrella: UmbrellaSession }>(
+      '/comandas/request-closing',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(data),
+      }
+    );
+
+    if (!res.success || !res.data?.umbrella) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao solicitar fechamento da conta.',
+        statusCode: res.statusCode,
+      };
+    }
+    return { success: true, data: res.data.umbrella };
+  }
+
+  async finalizeBillClosing(data: {
+    kioskId: string;
+    umbrellaNumber: number;
+    posAmountReceived?: number;
+    posDifference?: number;
+    securityCardCharged?: boolean;
+    securityCardChargeReason?: string;
+  }): Promise<ApiResult<{ umbrella: UmbrellaSession; alreadyFinalized: boolean }>> {
+    let opToken = this.getOperatorToken(data.kioskId);
+    if (!opToken) {
+      const boot = await this.bootstrapOperatorSession(data.kioskId);
+      if (boot.success && boot.data?.operatorToken) opToken = boot.data.operatorToken;
+    }
+
+    const headers: Record<string, string> = {};
+    if (opToken) headers['Authorization'] = `Bearer ${opToken}`;
+
+    const res = await this.request<{
+      success: boolean;
+      alreadyFinalized: boolean;
+      umbrella: UmbrellaSession;
+    }>('/comandas/finalize', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(data),
+    });
+
+    if (!res.success || !res.data?.umbrella) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao finalizar comanda.',
+        statusCode: res.statusCode,
+      };
+    }
+    return {
+      success: true,
+      data: {
+        umbrella: res.data.umbrella,
+        alreadyFinalized: Boolean(res.data.alreadyFinalized),
+      },
+    };
+  }
+
+  // ==========================================================================
+  // MÓDULO DE ATENDENTES E ATRIBUIÇÕES DE GUARDA-SÓIS
+  // ==========================================================================
+
+  async loginAttendantPin(kioskId: string, pin: string, deviceId: string, attendantId?: string): Promise<ApiResult<{ operatorToken: string; sessionId: string; attendant: any }>> {
+    const res = await this.request<{
+      success: boolean;
+      operatorToken: string;
+      sessionId: string;
+      attendant: any;
+    }>(`/kiosks/${kioskId}/attendants/pin-login`, {
+      method: 'POST',
+      body: JSON.stringify({ attendantId, pin, deviceId }),
+    });
+
+    if (!res.success || !res.data?.operatorToken) {
+      return { success: false, errorMessage: res.errorMessage || 'Falha ao autenticar PIN.', statusCode: res.statusCode };
+    }
+
+    this.setOperatorToken(kioskId, res.data.operatorToken);
+    return { success: true, data: res.data };
+  }
+
+  async logoutAttendant(kioskId: string): Promise<ApiResult<void>> {
+    const token = this.getOperatorToken(kioskId);
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{ success: boolean }>(`/kiosks/${kioskId}/attendants/logout`, {
+      method: 'POST',
+      headers,
+    });
+
+    if (token) {
+      this.operatorTokens.delete(kioskId);
+      if (typeof window !== 'undefined') {
+        try { sessionStorage.removeItem(`praiapay_op_token_${kioskId}`); } catch {}
+      }
+    }
+
+    return { success: res.success, errorMessage: res.errorMessage };
+  }
+
+  async getAttendants(kioskId: string): Promise<ApiResult<any[]>> {
+    const token = this.getOperatorToken(kioskId);
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{ success: boolean; attendants: any[] }>(`/kiosks/${kioskId}/attendants`, {
+      method: 'GET',
+      headers,
+    });
+
+    return { success: res.success, data: res.data?.attendants || [], errorMessage: res.errorMessage };
+  }
+
+  async createAttendant(kioskId: string, data: { name: string; pin: string; role: string }): Promise<ApiResult<any>> {
+    const token = this.getOperatorToken(kioskId);
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{ success: boolean; attendant: any }>(`/kiosks/${kioskId}/attendants`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(data),
+    });
+
+    return { success: res.success, data: res.data?.attendant, errorMessage: res.errorMessage };
+  }
+
+  async updateAttendantStatus(kioskId: string, attendantId: string, status: string, justification?: string): Promise<ApiResult<void>> {
+    const token = this.getOperatorToken(kioskId);
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{ success: boolean }>(`/kiosks/${kioskId}/attendants/${attendantId}/status`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status, justification }),
+    });
+
+    return { success: res.success, errorMessage: res.errorMessage };
+  }
+
+  async resetAttendantPin(kioskId: string, attendantId: string, newPin: string): Promise<ApiResult<void>> {
+    const token = this.getOperatorToken(kioskId);
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{ success: boolean }>(`/kiosks/${kioskId}/attendants/${attendantId}/reset-pin`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ newPin }),
+    });
+
+    return { success: res.success, errorMessage: res.errorMessage };
+  }
+
+  async unlockAttendantAccount(kioskId: string, attendantId: string): Promise<ApiResult<void>> {
+    const token = this.getOperatorToken(kioskId);
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{ success: boolean }>(`/kiosks/${kioskId}/attendants/${attendantId}/unlock`, {
+      method: 'POST',
+      headers,
+    });
+
+    return { success: res.success, errorMessage: res.errorMessage };
+  }
+
+  async getUmbrellaAssignments(kioskId: string): Promise<ApiResult<Record<number, any>>> {
+    const token = this.getOperatorToken(kioskId);
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{ success: boolean; assignments: Record<number, any> }>(`/kiosks/${kioskId}/umbrellas/assignments`, {
+      method: 'GET',
+      headers,
+    });
+
+    return { success: res.success, data: res.data?.assignments || {}, errorMessage: res.errorMessage };
+  }
+
+  async assignUmbrella(kioskId: string, umbrellaNumber: number, attendantId: string | null, justification?: string): Promise<ApiResult<void>> {
+    const token = this.getOperatorToken(kioskId);
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{ success: boolean }>(`/kiosks/${kioskId}/umbrellas/assign`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ umbrellaNumber, attendantId, justification }),
+    });
+
+    return { success: res.success, errorMessage: res.errorMessage };
+  }
+
+  async requestUmbrellaTransfer(kioskId: string, umbrellaNumber: number, targetAttendantId: string): Promise<ApiResult<void>> {
+    const token = this.getOperatorToken(kioskId);
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{ success: boolean }>(`/kiosks/${kioskId}/umbrellas/transfer/request`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ umbrellaNumber, targetAttendantId }),
+    });
+
+    return { success: res.success, errorMessage: res.errorMessage };
+  }
+
+  async confirmUmbrellaTransfer(kioskId: string, umbrellaNumber: number, accept: boolean): Promise<ApiResult<void>> {
+    const token = this.getOperatorToken(kioskId);
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{ success: boolean }>(`/kiosks/${kioskId}/umbrellas/transfer/confirm`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ umbrellaNumber, accept }),
+    });
+
+    return { success: res.success, errorMessage: res.errorMessage };
+  }
+
+  async directUmbrellaTransfer(kioskId: string, umbrellaNumber: number, targetAttendantId: string, justification: string): Promise<ApiResult<void>> {
+    const token = this.getOperatorToken(kioskId);
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{ success: boolean }>(`/kiosks/${kioskId}/umbrellas/transfer/direct`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ umbrellaNumber, targetAttendantId, justification }),
+    });
+
+    return { success: res.success, errorMessage: res.errorMessage };
+  }
+
+  async getUmbrellaAssignmentHistory(kioskId: string, umbrellaNumber: number): Promise<ApiResult<any[]>> {
+    const token = this.getOperatorToken(kioskId);
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{ success: boolean; history: any[] }>(`/kiosks/${kioskId}/umbrellas/${umbrellaNumber}/history`, {
+      method: 'GET',
+      headers,
+    });
+
+    return { success: res.success, data: res.data?.history || [], errorMessage: res.errorMessage };
+  }
+
+  async getAuditLogs(kioskId: string, limit = 100): Promise<ApiResult<any[]>> {
+    const token = this.getOperatorToken(kioskId);
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
+    const res = await this.request<{ success: boolean; logs: any[] }>(`/kiosks/${kioskId}/attendants/audit-log?limit=${limit}`, {
+      method: 'GET',
+      headers,
+    });
+
+    return { success: res.success, data: res.data?.logs || [], errorMessage: res.errorMessage };
+  }
+}
+
+export const operationsApiClient = new OperationsApiClient();
+

@@ -1,0 +1,272 @@
+import React, { useState } from 'react';
+import {
+  KioskProfile,
+  OrderItemEntry,
+  UmbrellaSession,
+} from '../data/kiosksData';
+import { MobileUmbrellaCheckIn } from '../components/MobileUmbrellaCheckIn';
+import { MobileDigitalMenuVoice } from '../components/MobileDigitalMenuVoice';
+import { MobileAccountSplitLimit } from '../components/MobileAccountSplitLimit';
+import { IPhoneStatusBar } from '../components/IPhoneStatusBar';
+import { AndroidStatusBar } from '../components/AndroidStatusBar';
+import { IOSInstallBanner } from '../components/IOSInstallBanner';
+import { PWAInstallBanner } from '../components/PWAInstallBanner';
+import { ClientProductOutOfStockAlertModal } from '../components/ClientProductOutOfStockAlertModal';
+import {
+  QrCode,
+  Utensils,
+  Receipt,
+  Smartphone,
+  ShieldCheck,
+  Bell,
+  CheckCircle2,
+  Footprints,
+  X,
+  ArrowRight,
+  Umbrella as UmbrellaIcon,
+  Lock,
+} from 'lucide-react';
+
+export type ClientMobileTab = 'checkin' | 'menu' | 'account';
+
+export interface AppPraiaPayClienteProps {
+  kiosk: KioskProfile;
+  activeUmbrella: UmbrellaSession;
+  currentDeviceId: string;
+  deviceMode?: 'iphone' | 'android';
+  onUpdateUmbrella: (session: UmbrellaSession) => void;
+  onReleaseUmbrella?: (umbrellaNumber: number) => void;
+  onConfirmByKiosk?: (umbrellaNumber: number) => void;
+  onPlaceOrder: (order: Omit<OrderItemEntry, 'id' | 'timestamp'>) => void;
+  onAcceptOrder?: (orderId: string) => void;
+  onDeliverOrder?: (orderId: string, verifiedCode?: string) => void;
+  onToggleMenuStock?: (menuItemId: string) => void;
+  onSwitchDevice?: (deviceId: string) => void;
+  onOpenTestModal?: () => void;
+  externalActiveTab?: ClientMobileTab;
+  onTabChange?: (tab: ClientMobileTab) => void;
+  deniedAlertOrder?: OrderItemEntry | null;
+  onClearDeniedAlertOrder?: () => void;
+}
+
+export const AppPraiaPayCliente: React.FC<AppPraiaPayClienteProps> = ({
+  kiosk,
+  activeUmbrella,
+  currentDeviceId,
+  deviceMode = 'iphone',
+  onUpdateUmbrella,
+  onReleaseUmbrella,
+  onConfirmByKiosk,
+  onPlaceOrder,
+  onAcceptOrder,
+  onDeliverOrder,
+  onToggleMenuStock,
+  onSwitchDevice,
+  onOpenTestModal,
+  externalActiveTab,
+  onTabChange,
+  deniedAlertOrder,
+  onClearDeniedAlertOrder,
+}) => {
+  const [internalTab, setInternalTab] = useState<ClientMobileTab>('checkin');
+  const activeTab = externalActiveTab || internalTab;
+
+  const setActiveTab = (tab: ClientMobileTab) => {
+    setInternalTab(tab);
+    if (onTabChange) onTabChange(tab);
+  };
+
+  const activeOrdersCount = (kiosk.orders ?? []).filter(
+    (o) =>
+      o.status !== 'Entregue no Guarda-Sol' &&
+      o.status !== 'Negado · Produto Acabou'
+  ).length;
+
+  const isCheckedIn = activeUmbrella.status !== 'Livre';
+
+  return (
+    <div className="w-full h-full flex flex-col bg-[#F8FAFC] text-slate-900 select-none overflow-hidden font-sans">
+      {/* Device Status Bar */}
+      {deviceMode === 'iphone' ? (
+        <IPhoneStatusBar
+          umbrellaNumber={activeUmbrella.umbrellaNumber}
+          kioskName={kiosk.name}
+          activeOrdersCount={activeOrdersCount}
+          securityCode={activeUmbrella.securityCode || '4321'}
+        />
+      ) : (
+        <AndroidStatusBar />
+      )}
+
+      {/* App Header Exclusivo do Cliente - Alto Contraste para o Sol da Praia */}
+      <header className="px-4 py-3 bg-white border-b border-slate-200 sticky top-0 z-20 flex items-center justify-between gap-2 shadow-xs">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-9 h-9 rounded-2xl bg-sky-600 flex items-center justify-center text-white shadow-xs shrink-0">
+            <UmbrellaIcon className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <h1 className="font-black text-sm text-slate-900 tracking-tight leading-none">
+              PraiaPay
+            </h1>
+            <p className="text-[11px] font-medium text-slate-600 truncate mt-0.5">
+              {kiosk.name}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {isCheckedIn ? (
+            <div className="flex items-center gap-1.5 px-3 py-1 bg-slate-900 text-white rounded-xl text-xs font-bold font-mono shadow-xs">
+              <span>GS #{activeUmbrella.umbrellaNumber}</span>
+              {activeUmbrella.securityCode && (
+                <span className="text-amber-400 font-black">
+                  · PIN {activeUmbrella.securityCode}
+                </span>
+              )}
+            </div>
+          ) : (
+            <div className="flex items-center gap-1 px-2.5 py-1 bg-amber-50 border border-amber-200 rounded-xl text-amber-800 text-xs font-bold">
+              <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+              <span>Sem Comanda</span>
+            </div>
+          )}
+        </div>
+      </header>
+
+      {/* Conteúdo Principal do Cliente */}
+      <main className="flex-1 overflow-y-auto px-4 pt-3 pb-6 no-scrollbar">
+        {activeTab === 'checkin' && (
+          <MobileUmbrellaCheckIn
+            kiosk={kiosk}
+            activeUmbrella={activeUmbrella}
+            currentDeviceId={currentDeviceId}
+            onUpdateUmbrella={onUpdateUmbrella}
+            onReleaseUmbrella={onReleaseUmbrella}
+            onConfirmByKiosk={onConfirmByKiosk || (() => {})}
+            onNavigateToMenu={() => setActiveTab('menu')}
+            onSwitchDevice={onSwitchDevice}
+          />
+        )}
+
+        {activeTab === 'menu' && (
+          <MobileDigitalMenuVoice
+            kiosk={kiosk}
+            activeUmbrella={activeUmbrella}
+            currentDeviceId={currentDeviceId}
+            onPlaceOrder={onPlaceOrder}
+            onAcceptOrder={onAcceptOrder || (() => {})}
+            onDeliverOrder={onDeliverOrder}
+            onToggleMenuStock={onToggleMenuStock || (() => {})}
+            onNavigateToCheckIn={() => setActiveTab('checkin')}
+          />
+        )}
+
+        {activeTab === 'account' && (
+          <MobileAccountSplitLimit
+            kiosk={kiosk}
+            activeUmbrella={activeUmbrella}
+            currentDeviceId={currentDeviceId}
+            onUpdateUmbrella={onUpdateUmbrella}
+            onReleaseUmbrella={onReleaseUmbrella}
+          />
+        )}
+      </main>
+
+      {/* Barra de Navegação Exclusiva do Cliente (3 Abas: Guarda-Sol, Cardápio, Comanda - Sem Aba de Quiosque!) */}
+      <nav className="sticky bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200/80 pb-[calc(env(safe-area-inset-bottom,0px)+8px)] pt-1">
+        <div className="max-w-md mx-auto grid grid-cols-3 items-center px-4">
+          <button
+            type="button"
+            onClick={() => setActiveTab('checkin')}
+            className="flex flex-col items-center justify-center py-1 transition-all active:scale-95"
+          >
+            <div
+              className={`flex items-center justify-center w-8 h-8 rounded-full transition-colors ${
+                activeTab === 'checkin'
+                  ? 'bg-[#0284C7] text-white shadow-xs'
+                  : 'text-slate-400 hover:text-slate-700'
+              }`}
+            >
+              <QrCode className="w-4 h-4" />
+            </div>
+            <span
+              className={`text-[11px] font-semibold mt-1 transition-colors ${
+                activeTab === 'checkin' ? 'text-[#0284C7]' : 'text-slate-500'
+              }`}
+            >
+              Guarda-Sol
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('menu')}
+            className="relative flex flex-col items-center justify-center py-1 transition-all active:scale-95"
+          >
+            <div
+              className={`flex items-center justify-center w-8 h-8 rounded-full transition-colors ${
+                activeTab === 'menu'
+                  ? 'bg-[#0284C7] text-white shadow-xs'
+                  : 'text-slate-400 hover:text-slate-700'
+              }`}
+            >
+              <Utensils className="w-4 h-4" />
+            </div>
+            <span
+              className={`text-[11px] font-semibold mt-1 transition-colors ${
+                activeTab === 'menu' ? 'text-[#0284C7]' : 'text-slate-500'
+              }`}
+            >
+              Cardápio
+            </span>
+            {activeOrdersCount > 0 && (
+              <span className="absolute top-0 right-7 w-4 h-4 bg-amber-500 text-white rounded-full text-[9px] font-bold flex items-center justify-center animate-pulse">
+                {activeOrdersCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('account')}
+            className="relative flex flex-col items-center justify-center py-1 transition-all active:scale-95"
+          >
+            <div
+              className={`flex items-center justify-center w-8 h-8 rounded-full transition-colors ${
+                activeTab === 'account'
+                  ? 'bg-[#0284C7] text-white shadow-xs'
+                  : 'text-slate-400 hover:text-slate-700'
+              }`}
+            >
+              <Receipt className="w-4 h-4" />
+            </div>
+            <span
+              className={`text-[11px] font-semibold mt-1 transition-colors ${
+                activeTab === 'account' ? 'text-[#0284C7]' : 'text-slate-500'
+              }`}
+            >
+              Comanda
+            </span>
+            {activeUmbrella.billClosing?.status === 'solicitado' && (
+              <span className="absolute top-0 right-7 w-2 h-2 bg-emerald-500 rounded-full animate-ping" />
+            )}
+          </button>
+        </div>
+      </nav>
+
+      {/* Alerta Imediato para o Cliente quando o Produto Acaba na Cozinha */}
+      {deniedAlertOrder && (
+        <ClientProductOutOfStockAlertModal
+          deniedOrder={deniedAlertOrder}
+          onClose={() => {
+            if (onClearDeniedAlertOrder) onClearDeniedAlertOrder();
+          }}
+          onNavigateToMenu={() => {
+            setActiveTab('menu');
+            if (onClearDeniedAlertOrder) onClearDeniedAlertOrder();
+          }}
+        />
+      )}
+    </div>
+  );
+};

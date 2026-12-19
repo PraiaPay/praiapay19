@@ -1,0 +1,44 @@
+# Dependências locais e artefatos de build/desenvolvimento
+node_modules/
+dist/
+dist-server/
+dev-dist/
+build/
+coverage/
+
+# Bancos de dados locais, WAL, backups e arquivos privados
+.data/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.bak
+*.bak*
+**/*.bak
+**/*.bak*
+*.zip
+public/praiapay.zip
+
+# Variáveis de ambiente, segredos, certificados e credenciais
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*credentials*.json
+*service-account*.json
+secrets/
+
+# Controle de versão, testes, logs e metadados locais
+.git/
+.gitignore
+.aistudio/
+tests/
+*.log
+npm-debug.log*
+.DS_Store
+README.md
+bun.lock

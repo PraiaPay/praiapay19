@@ -1,0 +1,196 @@
+import React from 'react';
+import {
+  KioskProfile,
+  MenuItem,
+} from '../data/kiosksData';
+import { IPhoneStatusBar } from '../components/IPhoneStatusBar';
+import { AndroidStatusBar } from '../components/AndroidStatusBar';
+import { MobileKiosksOperator } from '../components/MobileKiosksOperator';
+import { KioskNewOrderAlertModal } from '../components/KioskNewOrderAlertModal';
+
+interface AppPraiaPayQuiosqueProps {
+  kiosks: KioskProfile[];
+  activeKiosk: KioskProfile;
+  deviceMode?: 'iphone' | 'android';
+  onSelectKiosk: (kioskId: string) => void;
+  onUpdateKiosk?: (updated: KioskProfile) => void;
+  onRegisterNewKiosk?: (newKiosk: KioskProfile) => void;
+  onUpdateMenu?: (updatedMenu: MenuItem[]) => void;
+  onUpdateTotalUmbrellas?: (total: number) => void;
+  onConfirmUmbrella: (umbrellaNumber: number) => void;
+  onReleaseUmbrella?: (umbrellaNumber: number) => void;
+  onAcceptOrder: (orderId: string) => void;
+  onDenyOrder?: (orderId: string, reason?: string) => void;
+  onDeliverOrder: (orderId: string, verifiedCode?: string) => void;
+  onToggleMenuStock: (menuItemId: string) => void;
+  onUpdateMonetization?: (
+    kioskId: string,
+    model: 'fixed' | 'percentage',
+    commissionPercentage: number,
+    monthlyGrowthPercent: number
+  ) => void;
+  onAcceptBillClosing?: (umbrellaNumber: number, attendantId: string) => void;
+  onFinalizeBillClosing?: (
+    umbrellaNumber: number,
+    posDetails: {
+      posAmountReceived: number;
+      subtotal: number;
+      posReconciled: boolean;
+      securityCardCharged: boolean;
+    }
+  ) => void;
+  onToggleAttendantAvailability?: (kioskId: string, attendantId: string) => void;
+  onDailyClosing?: (
+    kioskId: string,
+    action: 'encerrar_dia' | 'pagar_comissao' | 'simular_bloqueio_dia_seguinte' | 'desbloquear'
+  ) => void;
+  onCloseAllComandas?: () => void;
+  onOpenTestModal?: () => void;
+  latestNewOrder?: any;
+  onClearLatestNewOrder?: () => void;
+  onSelectUmbrella?: (umbrellaNumber: number) => void;
+  onPlaceMultipleSimulatedOrders?: () => void;
+  initialScreen?: any;
+}
+
+export const AppPraiaPayQuiosque: React.FC<AppPraiaPayQuiosqueProps> = ({
+  kiosks,
+  activeKiosk,
+  deviceMode = 'iphone',
+  onSelectKiosk,
+  onUpdateKiosk,
+  onRegisterNewKiosk,
+  onUpdateMenu,
+  onUpdateTotalUmbrellas,
+  onConfirmUmbrella,
+  onReleaseUmbrella,
+  onAcceptOrder,
+  onDenyOrder,
+  onDeliverOrder,
+  onToggleMenuStock,
+  onUpdateMonetization,
+  onAcceptBillClosing,
+  onFinalizeBillClosing,
+  onToggleAttendantAvailability,
+  onDailyClosing,
+  onCloseAllComandas,
+  onOpenTestModal,
+  latestNewOrder,
+  onClearLatestNewOrder,
+  onSelectUmbrella,
+  onPlaceMultipleSimulatedOrders,
+  initialScreen,
+}) => {
+  // Filter orders waiting for kitchen acceptance
+  const pendingArrivalOrders = (activeKiosk?.orders ?? []).filter(
+    (o) => o.status === 'Aguardando Aceite'
+  );
+
+  const pendingOrders = (activeKiosk?.orders ?? []).filter(
+    (o) => o.status !== 'Entregue no Guarda-Sol' && o.status !== 'Negado · Produto Acabou'
+  );
+
+  const handleUpdateKioskData = (updated: KioskProfile) => {
+    if (onUpdateKiosk) {
+      onUpdateKiosk(updated);
+    }
+  };
+
+  const handleUpdateMenuData = (updatedMenu: MenuItem[]) => {
+    if (onUpdateMenu) {
+      onUpdateMenu(updatedMenu);
+    } else if (onUpdateKiosk) {
+      onUpdateKiosk({
+        ...activeKiosk,
+        menu: updatedMenu,
+      });
+    }
+  };
+
+  const handleUpdateTotalUmbrellasData = (total: number) => {
+    if (onUpdateTotalUmbrellas) {
+      onUpdateTotalUmbrellas(total);
+    } else if (onUpdateKiosk) {
+      onUpdateKiosk({
+        ...activeKiosk,
+        totalUmbrellas: total,
+      });
+    }
+  };
+
+  return (
+    <div className="w-full h-full flex flex-col bg-[#F8FAFC] text-slate-900 select-none overflow-hidden font-sans relative">
+      {/* Device Status Bar */}
+      {deviceMode === 'iphone' ? (
+        <IPhoneStatusBar
+          umbrellaNumber={14}
+          kioskName={activeKiosk.name}
+          activeOrdersCount={pendingOrders.length}
+          securityCode="OPR"
+        />
+      ) : (
+        <AndroidStatusBar />
+      )}
+
+      {/* Main Single-Screen Content (One screen at a time, zero whole-page scroll) */}
+      <main className="flex-1 w-full overflow-hidden relative">
+        <MobileKiosksOperator
+          kiosks={kiosks}
+          activeKiosk={activeKiosk}
+          onSelectKiosk={onSelectKiosk}
+          onConfirmUmbrella={onConfirmUmbrella}
+          onReleaseUmbrella={onReleaseUmbrella}
+          onAcceptOrder={onAcceptOrder}
+          onDenyOrder={onDenyOrder}
+          onDeliverOrder={onDeliverOrder}
+          onToggleMenuStock={onToggleMenuStock}
+          onUpdateMonetization={onUpdateMonetization}
+          onAcceptBillClosing={onAcceptBillClosing}
+          onFinalizeBillClosing={onFinalizeBillClosing}
+          onToggleAttendantAvailability={onToggleAttendantAvailability}
+          onDailyClosing={onDailyClosing}
+          onCloseAllComandas={onCloseAllComandas}
+          onUpdateKiosk={handleUpdateKioskData}
+          onRegisterNewKiosk={onRegisterNewKiosk}
+          onUpdateMenu={handleUpdateMenuData}
+          onUpdateTotalUmbrellas={handleUpdateTotalUmbrellasData}
+          onPlaceMultipleSimulatedOrders={onPlaceMultipleSimulatedOrders}
+          initialScreen={initialScreen}
+        />
+      </main>
+
+      {/* ========================================================================= */}
+      {/* POP-UP / TELA DE ALERTA IMEDIATA NA HORA QUE O PEDIDO CHEGA                */}
+      {/* Exigência do Usuário:                                                     */}
+      {/* "Quando houver mais de um pedido simultaneamente exibir uma lista por     */}
+      {/* ordem de chegada. Essa lista deve ficar exibida na tela até que todos os */}
+      {/* pedidos sejam aceitos ou não. Deve haver botão para aceitar e para negar  */}
+      {/* informando que o produto acabou..."                                       */}
+      {/* ========================================================================= */}
+      {pendingArrivalOrders.length > 0 && (
+        <KioskNewOrderAlertModal
+          orders={pendingArrivalOrders}
+          menu={activeKiosk.menu}
+          onAcceptOrder={(orderId) => {
+            onAcceptOrder(orderId);
+            if (pendingArrivalOrders.length <= 1 && onClearLatestNewOrder) {
+              onClearLatestNewOrder();
+            }
+          }}
+          onDenyOrder={(orderId, reason) => {
+            if (onDenyOrder) {
+              onDenyOrder(orderId, reason);
+            }
+            if (pendingArrivalOrders.length <= 1 && onClearLatestNewOrder) {
+              onClearLatestNewOrder();
+            }
+          }}
+          onAcceptAll={() => {
+            pendingArrivalOrders.forEach((o) => onAcceptOrder(o.id));
+            if (onClearLatestNewOrder) onClearLatestNewOrder();
+          }}
+        />
+      )}
+    </div>
+  );
+};

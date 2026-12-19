@@ -1,0 +1,1831 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  INITIAL_KIOSKS,
+  KioskProfile,
+  OrderItemEntry,
+  MenuItem,
+  UmbrellaSession,
+} from './data/kiosksData';
+import { getFinancialGateway } from './services/financialAdapter';
+import { inventoryManager } from './services/inventoryService';
+import { playBeachAlertSound } from './utils/audioAlert';
+import { operationsApiClient } from './services/operationsApiClient';
+import { AppPraiaPayCliente, ClientMobileTab } from './apps/AppPraiaPayCliente';
+import { AppPraiaPayQuiosque } from './apps/AppPraiaPayQuiosque';
+import { DeviceTestModal } from './components/DeviceTestModal';
+import {
+  Smartphone,
+  Monitor,
+  QrCode,
+  Apple,
+  Bell,
+  X,
+  ArrowRight,
+  CheckCircle2,
+  Footprints,
+  Store,
+  Umbrella as UmbrellaIcon,
+  Columns,
+  Sparkles,
+  RefreshCw,
+  Zap,
+  Lock,
+  Receipt,
+  CreditCard,
+  RotateCcw,
+} from 'lucide-react';
+
+export type AppViewMode = 'cliente' | 'quiosque' | 'split';
+
+interface GlobalAlertNotification {
+  id: string;
+  title: string;
+  message: string;
+  type: 'info' | 'success' | 'alert';
+  umbrellaNumber?: number;
+  sourceApp?: 'cliente' | 'quiosque';
+  actionTargetApp?: AppViewMode;
+  actionTab?: ClientMobileTab | 'kiosks';
+  actionLabel?: string;
+}
+
+const DEFAULT_FALLBACK_UMBRELLA: UmbrellaSession = {
+  umbrellaNumber: 1,
+  qrCodeHash: 'QR-GS1',
+  status: 'Livre',
+  customerName: '',
+  customerPhone: '',
+  securityCode: '',
+  cardBrand: 'Mastercard',
+  cardLast4: '',
+  cardTokenVerified: false,
+  locationEnabled: false,
+  coordinates: '',
+  peopleCount: 1,
+  limitMode: 'total',
+  spendingLimit: 300,
+  checkInTime: '',
+};
+
+const EMPTY_KIOSK_TEMPLATE: KioskProfile = {
+  id: 'quiosque-manual',
+  code: 'ORLA-NOVO',
+  name: 'Meu Quiosque',
+  legalName: '',
+  beach: 'Praia Local',
+  city: 'Cidade Litorânea',
+  state: 'RJ',
+  phone: '',
+  region: 'Sudeste',
+  totalUmbrellas: 10,
+  occupiedUmbrellas: 0,
+  activeOrdersCount: 0,
+  avgWaitMinutes: 15,
+  monthlyRevenue: 0,
+  monthlyGrowthPercent: 0,
+  targetGrowthPercent: 20,
+  monetizationModel: 'percentage',
+  fixedMonthlyFee: 0,
+  commissionPercentage: 2.0,
+  managerName: '',
+  rating: 5.0,
+  attendants: [],
+  menu: [],
+  umbrellas: Array.from({ length: 10 }, (_, i) => ({
+    umbrellaNumber: i + 1,
+    qrCodeHash: `QR-GS${i + 1}`,
+    status: 'Livre' as const,
+    customerName: '',
+    customerPhone: '',
+    securityCode: '',
+    cardBrand: 'Mastercard',
+    cardLast4: '',
+    cardTokenVerified: false,
+    locationEnabled: true,
+    coordinates: '',
+    peopleCount: 2,
+    limitMode: 'per_person' as const,
+    spendingLimit: 150,
+    checkInTime: '',
+  })),
+  orders: [],
+};
+
+export default function App() {
+  const [kiosks, setKiosks] = useState<KioskProfile[]>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const saved = localStorage.getItem('praiapay_kiosks_state');
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            const nonFictitious = parsed.filter(
+              (p: any) => !['kiosk-ipanema', 'kiosk-cumbuco', 'kiosk-jurere', 'kiosk-carneiros'].includes(p.id)
+            );
+            if (nonFictitious.length > 0) {
+              return nonFictitious;
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('Erro ao restaurar estado de quiosques:', err);
+      }
+    }
+    return [];
+  });
+
+  const [activeKioskId, setActiveKioskId] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('praiapay_active_kiosk_id');
+      if (saved && !['kiosk-ipanema', 'kiosk-cumbuco', 'kiosk-jurere', 'kiosk-carneiros'].includes(saved)) {
+        return saved;
+      }
+    }
+    return 'quiosque-manual';
+  });
+
+  const [selectedUmbrellaNumber, setSelectedUmbrellaNumber] = useState<number>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('praiapay_selected_umbrella_num');
+      if (saved) {
+        const parsed = parseInt(saved, 10);
+        if (!isNaN(parsed)) return parsed;
+      }
+    }
+    return 14;
+  });
+
+  const [showDeviceFrame, setShowDeviceFrame] = useState<boolean>(true);
+  const [isTestModalOpen, setIsTestModalOpen] = useState<boolean>(false);
+  const [clientActiveTab, setClientActiveTab] = useState<ClientMobileTab>('checkin');
+  const [globalAlert, setGlobalAlert] = useState<GlobalAlertNotification | null>(null);
+  const [latestNewOrder, setLatestNewOrder] = useState<OrderItemEntry | null>(null);
+  const [deniedAlertOrder, setDeniedAlertOrder] = useState<OrderItemEntry | null>(null);
+  const [kioskInitialScreen, setKioskInitialScreen] = useState<string | undefined>(undefined);
+
+  // Refs para controle de alertas sonoros/visuais únicos por ID de pedido
+  const knownOrderIdsRef = useRef<Set<string>>(new Set());
+  const alertedOrderIdsRef = useRef<Set<string>>(new Set());
+  const alertedDeniedOrderIdsRef = useRef<Set<string>>(new Set());
+  const isInitialSyncRef = useRef<boolean>(true);
+
+  // 1. Carga inicial oficial a partir da API central do backend
+  useEffect(() => {
+    let isMounted = true;
+    operationsApiClient.getKiosks().then((res) => {
+      if (!isMounted || !res.success || !res.data || res.data.length === 0) return;
+      const backendKiosks = res.data;
+
+      // Mescla com estado existente preservando umbrellas e orders locais caso venham vazios do perfil público
+      setKiosks((prev) => {
+        const merged = prev.map((k) => {
+          const bk = backendKiosks.find((b) => b.id === k.id);
+          if (!bk) return k;
+          const fallback = INITIAL_KIOSKS.find((ik) => ik.id === k.id);
+          return {
+            ...k,
+            ...bk,
+            menu: (bk.menu && bk.menu.length > 0) ? bk.menu : (k.menu ?? fallback?.menu ?? []),
+            umbrellas: (bk.umbrellas && bk.umbrellas.length > 0) ? bk.umbrellas : (k.umbrellas ?? fallback?.umbrellas ?? []),
+            orders: bk.orders ? bk.orders : (k.orders ?? fallback?.orders ?? []),
+            attendants: bk.attendants ? bk.attendants : (k.attendants ?? fallback?.attendants ?? []),
+          } as KioskProfile;
+        });
+
+        for (const bk of backendKiosks) {
+          if (!merged.some((m) => m.id === bk.id)) {
+            const fallback = INITIAL_KIOSKS.find((ik) => ik.id === bk.id);
+            merged.push({
+              ...bk,
+              umbrellas: (bk.umbrellas && bk.umbrellas.length > 0) ? bk.umbrellas : (fallback?.umbrellas ?? []),
+              orders: bk.orders ? bk.orders : (fallback?.orders ?? []),
+              attendants: bk.attendants ? bk.attendants : (fallback?.attendants ?? []),
+              menu: (bk.menu && bk.menu.length > 0) ? bk.menu : (fallback?.menu ?? []),
+            } as KioskProfile);
+          }
+        }
+        return merged;
+      });
+
+      backendKiosks.forEach((k) => {
+        (k.orders ?? []).forEach((o) => {
+          knownOrderIdsRef.current.add(o.id);
+          alertedOrderIdsRef.current.add(o.id);
+          if (o.status === 'Negado · Produto Acabou') {
+            alertedDeniedOrderIdsRef.current.add(o.id);
+          }
+        });
+      });
+      isInitialSyncRef.current = false;
+    });
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  // 2. Consulta periódica (Polling a cada 2.5s) para sincronização em tempo real entre dois iPhones físicos
+  useEffect(() => {
+    let isMounted = true;
+    operationsApiClient.bootstrapOperatorSession(activeKioskId).catch(() => {});
+
+    const pollBackendKiosk = async () => {
+      // Pausa a consulta caso a tela do aparelho esteja oculta/em segundo plano (economia de bateria)
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+
+      try {
+        const res = await operationsApiClient.getKiosk(activeKioskId);
+        if (!isMounted || !res.success || !res.data) return;
+
+        const backendKiosk = res.data;
+        const kioskOrders = backendKiosk.orders ?? [];
+        const kioskUmbrellas = backendKiosk.umbrellas ?? [];
+
+        // Se for a primeira sincronização, apenas registra os pedidos conhecidos
+        if (isInitialSyncRef.current) {
+          (backendKiosk.orders ?? []).forEach((o) => {
+            knownOrderIdsRef.current.add(o.id);
+            alertedOrderIdsRef.current.add(o.id);
+            if (o.status === 'Negado · Produto Acabou') {
+              alertedDeniedOrderIdsRef.current.add(o.id);
+            }
+          });
+          isInitialSyncRef.current = false;
+        } else {
+          // Detecta novos pedidos que chegaram no backend vindos de outro celular/dispositivo
+          for (const order of (backendKiosk.orders ?? [])) {
+            if (!alertedOrderIdsRef.current.has(order.id)) {
+              alertedOrderIdsRef.current.add(order.id);
+              knownOrderIdsRef.current.add(order.id);
+
+              if (order.status === 'Aguardando Aceite') {
+                // Alerta sonoro e visual disparado UMA ÚNICA VEZ por pedido no quiosque
+                playBeachAlertSound();
+                setLatestNewOrder(order);
+
+                setGlobalAlert({
+                  id: `order_arrived_${order.id}`,
+                  title: 'Novo Pedido Recebido no appPraiaPay_Quiosque!',
+                  message: `${order.name} (x${order.quantity}) para ${order.orderedBy}. Em preparo na cozinha.`,
+                  type: 'info',
+                  sourceApp: 'cliente',
+                  actionTargetApp: 'quiosque',
+                  actionLabel: 'Ver no Quiosque',
+                });
+              }
+            }
+
+            // Alerta para o cliente caso um pedido tenha sido negado pelo quiosque por falta de produto
+            if (
+              order.status === 'Negado · Produto Acabou' &&
+              !alertedDeniedOrderIdsRef.current.has(order.id)
+            ) {
+              alertedDeniedOrderIdsRef.current.add(order.id);
+              playBeachAlertSound();
+              setDeniedAlertOrder(order);
+            }
+          }
+        }
+
+        // Atualiza o estado do quiosque ativo com os dados oficiais do backend, preservando dados caso o retorno seja público
+        setKiosks((prev) =>
+          prev.map((k) => {
+            if (k.id !== backendKiosk.id) return k;
+            const fallback = INITIAL_KIOSKS.find((ik) => ik.id === k.id) || k;
+
+            const hasOperationalUmbrellas = Array.isArray(backendKiosk.umbrellas);
+            const hasOperationalOrders = Array.isArray(backendKiosk.orders);
+            const hasOperationalAttendants = Array.isArray(backendKiosk.attendants);
+
+            const finalUmbrellas = hasOperationalUmbrellas && backendKiosk.umbrellas!.length > 0
+              ? backendKiosk.umbrellas!
+              : ((k.umbrellas && k.umbrellas.length > 0) ? k.umbrellas : (fallback.umbrellas ?? []));
+
+            const finalOrders = hasOperationalOrders
+              ? backendKiosk.orders!
+              : (k.orders ?? fallback.orders ?? []);
+
+            const finalAttendants = hasOperationalAttendants
+              ? backendKiosk.attendants!
+              : (k.attendants ?? fallback.attendants ?? []);
+
+            return {
+              ...k,
+              ...backendKiosk,
+              menu: (backendKiosk.menu && backendKiosk.menu.length > 0) ? backendKiosk.menu : (k.menu ?? fallback.menu ?? []),
+              umbrellas: finalUmbrellas,
+              orders: finalOrders,
+              attendants: finalAttendants,
+            };
+          })
+        );
+      } catch {
+        // Erro transitório de rede não quebra a interface
+      }
+    };
+
+    const intervalId = setInterval(pollBackendKiosk, 2500);
+
+    return () => {
+      isMounted = false;
+      clearInterval(intervalId);
+    };
+  }, [activeKioskId]);
+
+  // Sincronização do localStorage como cache resiliente
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('praiapay_kiosks_state', JSON.stringify(kiosks));
+      } catch (err) {
+        console.warn('Erro ao salvar estado de quiosques no cache:', err);
+      }
+    }
+  }, [kiosks]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('praiapay_active_kiosk_id', activeKioskId);
+    }
+  }, [activeKioskId]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('praiapay_selected_umbrella_num', String(selectedUmbrellaNumber));
+    }
+  }, [selectedUmbrellaNumber]);
+
+  // App Selection: appPraiaPay_Cliente vs appPraiaPay_Quiosque vs Teste Lado a Lado
+  const [appMode, setAppMode] = useState<AppViewMode>(() => {
+    if (typeof window !== 'undefined') {
+      const urlParams = new URLSearchParams(window.location.search);
+      const paramApp = urlParams.get('app');
+      if (paramApp === 'cliente' || paramApp === 'quiosque' || paramApp === 'split') {
+        return paramApp;
+      }
+      const saved = localStorage.getItem('praiapay_active_app_view') as AppViewMode;
+      if (saved && (saved === 'cliente' || saved === 'quiosque' || saved === 'split')) {
+        return saved;
+      }
+      // On desktop wider screens default to split mode for effective side-by-side testing!
+      if (window.innerWidth >= 1100) {
+        return 'split';
+      }
+      return 'cliente';
+    }
+    return 'split';
+  });
+
+  const [currentDeviceId, setCurrentDeviceId] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('praiapay_device_id');
+      if (saved) return saved;
+      localStorage.setItem('praiapay_device_id', 'dev_primary_titular');
+    }
+    return 'dev_primary_titular';
+  });
+
+  const [deviceMode, setDeviceMode] = useState<'iphone' | 'android'>(() => {
+    if (typeof window !== 'undefined') {
+      const ua = window.navigator.userAgent.toLowerCase();
+      if (/android/.test(ua)) return 'android';
+      if (/iphone|ipad|ipod/.test(ua)) return 'iphone';
+    }
+    return 'iphone';
+  });
+
+  // Keep URL query param in sync with app mode for easy sharing and reload
+  const handleSelectAppMode = (mode: AppViewMode) => {
+    setAppMode(mode);
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('praiapay_active_app_view', mode);
+      const url = new URL(window.location.href);
+      url.searchParams.set('app', mode);
+      window.history.replaceState({}, '', url.toString());
+    }
+  };
+
+  const activeKiosk: KioskProfile =
+    kiosks.find((k) => k.id === activeKioskId) ||
+    kiosks[0] ||
+    EMPTY_KIOSK_TEMPLATE;
+
+  const activeUmbrellaList: UmbrellaSession[] =
+    (activeKiosk?.umbrellas && activeKiosk.umbrellas.length > 0)
+      ? activeKiosk.umbrellas
+      : EMPTY_KIOSK_TEMPLATE.umbrellas;
+
+  const activeUmbrella: UmbrellaSession =
+    activeUmbrellaList.find((u) => u.umbrellaNumber === selectedUmbrellaNumber) ||
+    activeUmbrellaList[0] ||
+    DEFAULT_FALLBACK_UMBRELLA;
+
+  const handleSwitchDevice = (deviceId: string) => {
+    setCurrentDeviceId(deviceId);
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('praiapay_device_id', deviceId);
+    }
+  };
+
+  const handleSelectKiosk = (nextKioskId: string) => {
+    setActiveKioskId(nextKioskId);
+    const nextKiosk = kiosks.find((k) => k.id === nextKioskId) || EMPTY_KIOSK_TEMPLATE;
+    const umbrellas = (nextKiosk?.umbrellas && nextKiosk.umbrellas.length > 0)
+      ? nextKiosk.umbrellas
+      : EMPTY_KIOSK_TEMPLATE.umbrellas;
+    if (umbrellas.length > 0) {
+      setSelectedUmbrellaNumber(umbrellas[0].umbrellaNumber);
+    }
+  };
+
+  const handleUpdateUmbrella = (updatedSession: UmbrellaSession) => {
+    setSelectedUmbrellaNumber(updatedSession.umbrellaNumber);
+
+    // Se estiver efetuando check-in no guarda-sol, persiste no backend
+    if (
+      updatedSession.status !== 'Livre' &&
+      updatedSession.customerPhone &&
+      activeUmbrella.status === 'Livre'
+    ) {
+      operationsApiClient
+        .checkinComanda({
+          kioskId: activeKiosk.id,
+          umbrellaNumber: updatedSession.umbrellaNumber,
+          customerName: updatedSession.customerName,
+          customerPhone: updatedSession.customerPhone,
+          securityCode: updatedSession.securityCode,
+          peopleCount: updatedSession.peopleCount,
+          limitMode: updatedSession.limitMode,
+          spendingLimit: updatedSession.spendingLimit,
+          cardBrand: updatedSession.cardBrand,
+          cardLast4: updatedSession.cardLast4,
+          customerPhoneProof: updatedSession.customerPhoneVerificationProof,
+          customerEmail: updatedSession.customerEmail,
+          customerEmailProof: updatedSession.customerEmailVerificationProof,
+        })
+        .catch(() => {});
+    } else if (
+      updatedSession.billClosing?.status === 'solicitado' &&
+      activeUmbrella.billClosing?.status !== 'solicitado'
+    ) {
+      // Solicitação oficial de encerramento enviada ao backend
+      operationsApiClient
+        .requestBillClosing({
+          kioskId: activeKiosk.id,
+          umbrellaNumber: updatedSession.umbrellaNumber,
+          peopleCount: updatedSession.billClosing.peopleCount,
+          tipIncluded: updatedSession.billClosing.tipIncluded,
+          paymentMethod: updatedSession.billClosing.paymentMethod,
+          cashPct: updatedSession.billClosing.cashPct,
+        })
+        .catch(() => {});
+
+      setGlobalAlert({
+        id: String(Date.now()),
+        title: `Guarda-Sol #${updatedSession.umbrellaNumber} solicitou Fechamento da Conta!`,
+        message: `Total: R$ ${updatedSession.billClosing.totalAmount.toFixed(2).replace('.', ',')} (${
+          updatedSession.billClosing.tipIncluded ? '10% de serviço aceito' : 'sem taxa'
+        }). Despache um atendente com a maquininha do quiosque.`,
+        type: 'alert',
+        umbrellaNumber: updatedSession.umbrellaNumber,
+        sourceApp: 'cliente',
+        actionTargetApp: 'quiosque',
+        actionLabel: 'Ver no appPraiaPay_Quiosque',
+      });
+
+      if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+        try {
+          navigator.vibrate([100, 50, 100]);
+        } catch {}
+      }
+    }
+
+    setKiosks((prev) =>
+      prev.map((k) => {
+        if (k.id !== activeKiosk.id) return k;
+        const umbrellas = k.umbrellas ?? [];
+        const exists = umbrellas.some(
+          (u) => u.umbrellaNumber === updatedSession.umbrellaNumber
+        );
+        const updatedList = exists
+          ? umbrellas.map((u) =>
+              u.umbrellaNumber === updatedSession.umbrellaNumber ? updatedSession : u
+            )
+          : [updatedSession, ...umbrellas];
+        return { ...k, umbrellas: updatedList };
+      })
+    );
+  };
+
+  const handleReleaseUmbrella = (umbrellaNumber: number) => {
+    setKiosks((prev) =>
+      prev.map((k) => {
+        if (k.id !== activeKiosk.id) return k;
+        const orders = k.orders ?? [];
+        const remainingOrders = orders.filter(
+          (o) => !o.orderedBy.includes(`#${umbrellaNumber}`)
+        );
+        const umbrellas = k.umbrellas ?? [];
+        return {
+          ...k,
+          occupiedUmbrellas: Math.max(0, k.occupiedUmbrellas - 1),
+          activeOrdersCount: remainingOrders.filter((o) => o.status !== 'Entregue no Guarda-Sol').length,
+          orders: remainingOrders,
+          umbrellas: umbrellas.map((u) =>
+            u.umbrellaNumber === umbrellaNumber
+              ? {
+                  ...u,
+                  status: 'Livre',
+                  customerName: '',
+                  customerPhone: '',
+                  securityCode: '',
+                  registeredDeviceId: undefined,
+                  registeredDeviceLabel: undefined,
+                  cardBrand: 'Mastercard',
+                  cardLast4: '',
+                  cardToken: undefined,
+                  cardTokenVerified: false,
+                  checkInTime: '',
+                  billClosing: undefined,
+                  activeSaleId: undefined,
+                }
+              : u
+          ),
+        };
+      })
+    );
+  };
+
+  const handleCloseAllComandas = () => {
+    setKiosks((prev) =>
+      prev.map((k) => ({
+        ...k,
+        occupiedUmbrellas: 0,
+        activeOrdersCount: 0,
+        orders: [],
+        attendants: (k.attendants || []).map((a) => ({
+          ...a,
+          isAvailable: true,
+          assignedUmbrella: undefined,
+        })),
+        umbrellas: (k.umbrellas ?? []).map((u) => ({
+          ...u,
+          status: 'Livre' as const,
+          customerName: '',
+          customerPhone: '',
+          securityCode: '',
+          registeredDeviceId: undefined,
+          registeredDeviceLabel: undefined,
+          cardBrand: 'Mastercard',
+          cardLast4: '',
+          cardToken: undefined,
+          cardTokenVerified: false,
+          checkInTime: '',
+          billClosing: undefined,
+          activeSaleId: undefined,
+        })),
+      }))
+    );
+
+    setClientActiveTab('checkin');
+
+    setGlobalAlert({
+      id: String(Date.now()),
+      title: 'Todas as Comandas Fechadas com Sucesso!',
+      message: 'Todos os guarda-sóis foram liberados (status Livre) e os pedidos anteriores foram arquivados para você realizar novos testes.',
+      type: 'success',
+      actionLabel: 'OK',
+    });
+  };
+
+  const handleConfirmUmbrellaByKiosk = (umbrellaNumber: number) => {
+    setKiosks((prev) =>
+      prev.map((k) => {
+        if (k.id !== activeKiosk.id) return k;
+        return {
+          ...k,
+          umbrellas: (k.umbrellas ?? []).map((u) =>
+            u.umbrellaNumber === umbrellaNumber
+              ? { ...u, status: 'Confirmado pelo Quiosque' }
+              : u
+          ),
+        };
+      })
+    );
+  };
+
+  const handlePlaceOrder = async (newOrder: Omit<OrderItemEntry, 'id' | 'timestamp'>) => {
+    // Regra de Integridade (Cenário 6): Cliente não verificado não realiza pedidos
+    if (activeUmbrella.status === 'Livre' || !activeUmbrella.customerPhoneVerificationProof) {
+      setGlobalAlert({
+        id: String(Date.now()),
+        title: 'Pedido Não Autorizado',
+        message: 'Apenas clientes com comanda aberta e telefone verificado podem realizar pedidos.',
+        type: 'alert',
+        sourceApp: 'cliente',
+      });
+      return;
+    }
+
+    // Identificador único de requisição para idempotência mandatória
+    const clientRequestId = `req_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+
+    try {
+      const res = await operationsApiClient.placeOrder({
+        kioskId: activeKiosk.id,
+        umbrellaNumber: activeUmbrella.umbrellaNumber,
+        menuItemId: newOrder.menuItemId,
+        quantity: newOrder.quantity,
+        notes: newOrder.notes,
+        orderedVia: newOrder.orderedVia,
+        clientRequestId,
+      });
+
+      if (!res.success || !res.data) {
+        setGlobalAlert({
+          id: String(Date.now()),
+          title: 'Pedido Não Realizado',
+          message: res.errorMessage || 'Falha ao processar o pedido no servidor.',
+          type: 'alert',
+          sourceApp: 'cliente',
+        });
+        return;
+      }
+
+      const confirmedOrder = res.data.order;
+      knownOrderIdsRef.current.add(confirmedOrder.id);
+      alertedOrderIdsRef.current.add(confirmedOrder.id);
+
+      // Atualiza o estado imediatamente com o pedido oficial confirmado pelo backend
+      setKiosks((prev) =>
+        prev.map((k) => {
+          if (k.id !== activeKiosk.id) return k;
+          const currentOrders = k.orders ?? [];
+          const exists = currentOrders.some((o) => o.id === confirmedOrder.id);
+          const updatedOrders = exists
+            ? currentOrders.map((o) => (o.id === confirmedOrder.id ? confirmedOrder : o))
+            : [confirmedOrder, ...currentOrders];
+          return {
+            ...k,
+            activeOrdersCount: updatedOrders.filter(
+              (o) => o.status !== 'Entregue no Guarda-Sol' && o.status !== 'Negado · Produto Acabou'
+            ).length,
+            orders: updatedOrders,
+          };
+        })
+      );
+
+      // Trigger instant alert in Kiosk app if in split or quiosque view
+      if (appMode === 'split' || appMode === 'quiosque') {
+        setLatestNewOrder(confirmedOrder);
+      }
+
+      setGlobalAlert({
+        id: String(Date.now()),
+        title: 'Novo Pedido Confirmado pelo Servidor!',
+        message: `${confirmedOrder.name} (x${confirmedOrder.quantity}) para ${confirmedOrder.orderedBy}. Em preparo na cozinha.`,
+        type: 'info',
+        sourceApp: 'cliente',
+        actionTargetApp: 'quiosque',
+        actionLabel: 'Ver no Quiosque',
+      });
+    } catch {
+      setGlobalAlert({
+        id: String(Date.now()),
+        title: 'Falha de Conexão',
+        message: 'Não foi possível contatar o servidor para confirmar seu pedido.',
+        type: 'alert',
+        sourceApp: 'cliente',
+      });
+    }
+  };
+
+  const handleUpdateKiosk = (updatedKiosk: KioskProfile) => {
+    setKiosks((prev) =>
+      prev.map((k) => (k.id === updatedKiosk.id ? updatedKiosk : k))
+    );
+  };
+
+  const handleRegisterNewKiosk = (newKiosk: KioskProfile) => {
+    setKiosks((prev) => [newKiosk, ...prev.filter((k) => k.id !== 'quiosque-manual')]);
+    setActiveKioskId(newKiosk.id);
+    setSelectedUmbrellaNumber(1);
+    setKioskInitialScreen(undefined);
+    operationsApiClient.createKiosk(newKiosk).catch(() => {});
+  };
+
+  const handleUpdateMenu = (updatedMenu: MenuItem[]) => {
+    setKiosks((prev) =>
+      prev.map((k) => (k.id === activeKiosk.id ? { ...k, menu: updatedMenu } : k))
+    );
+  };
+
+  const handleUpdateTotalUmbrellas = (total: number) => {
+    setKiosks((prev) =>
+      prev.map((k) => {
+        if (k.id !== activeKiosk.id) return k;
+        const currentUmbrellas = k.umbrellas ?? [];
+        const currentCount = currentUmbrellas.length;
+        let newUmbrellas = [...currentUmbrellas];
+        if (total > currentCount) {
+          const additional = Array.from({ length: total - currentCount }, (_, idx) => {
+            const num = currentCount + idx + 1;
+            return {
+              umbrellaNumber: num,
+              qrCodeHash: `QR-${k.id}-GS${num}`,
+              status: 'Livre' as const,
+              customerName: '',
+              customerPhone: '',
+              securityCode: '4321',
+              cardBrand: 'Mastercard',
+              cardLast4: '',
+              cardTokenVerified: false,
+              locationEnabled: true,
+              coordinates: 'Orla da Praia',
+              peopleCount: 2,
+              limitMode: 'per_person' as const,
+              spendingLimit: 120,
+              checkInTime: '',
+            };
+          });
+          newUmbrellas = [...newUmbrellas, ...additional];
+        }
+        return {
+          ...k,
+          totalUmbrellas: total,
+          umbrellas: newUmbrellas,
+        };
+      })
+    );
+  };
+
+  const handleAcceptOrder = async (orderId: string) => {
+    try {
+      const res = await operationsApiClient.updateOrderStatus({
+        kioskId: activeKiosk.id,
+        orderId,
+        newStatus: 'Aceite · Preparando',
+      });
+
+      if (!res.success || !res.data) {
+        setGlobalAlert({
+          id: String(Date.now()),
+          title: 'Estoque Esgotado ou Falha no Pedido!',
+          message: res.errorMessage || 'O pedido não pôde ser aceito no servidor.',
+          type: 'alert',
+          actionLabel: 'OK',
+        });
+        return;
+      }
+
+      const updatedOrder = res.data;
+      setKiosks((prev) =>
+        prev.map((k) => {
+          if (k.id !== activeKiosk.id) return k;
+          return {
+            ...k,
+            orders: (k.orders ?? []).map((o) => (o.id === orderId ? updatedOrder : o)),
+          };
+        })
+      );
+    } catch {
+      // transient network error
+    }
+  };
+
+  const handleDenyOrder = async (orderId: string, reason?: string) => {
+    try {
+      const res = await operationsApiClient.updateOrderStatus({
+        kioskId: activeKiosk.id,
+        orderId,
+        newStatus: 'Negado · Produto Acabou',
+        deniedReason: reason,
+      });
+
+      if (!res.success || !res.data) {
+        setGlobalAlert({
+          id: String(Date.now()),
+          title: 'Falha ao Negar Pedido',
+          message: res.errorMessage || 'Não foi possível atualizar o pedido no servidor.',
+          type: 'alert',
+        });
+        return;
+      }
+
+      const deniedItem = res.data;
+      alertedDeniedOrderIdsRef.current.add(deniedItem.id);
+
+      setKiosks((prev) =>
+        prev.map((k) => {
+          if (k.id !== activeKiosk.id) return k;
+          return {
+            ...k,
+            orders: (k.orders ?? []).map((o) => (o.id === orderId ? deniedItem : o)),
+          };
+        })
+      );
+
+      playBeachAlertSound();
+      setDeniedAlertOrder(deniedItem);
+
+      setGlobalAlert({
+        id: String(Date.now()),
+        title: 'Produto Acabou! Pedido Negado pelo Quiosque',
+        message: `O item "${deniedItem.name}" acabou no estoque. O cliente no Guarda-Sol #${deniedItem.umbrellaNumber || activeUmbrella.umbrellaNumber} foi alertado na mesma hora e nenhuma cobrança será efetuada na comanda.`,
+        type: 'alert',
+        umbrellaNumber: deniedItem.umbrellaNumber,
+        sourceApp: 'quiosque',
+        actionTargetApp: 'cliente',
+        actionTab: 'menu',
+        actionLabel: 'Ver Alerta no Cliente',
+      });
+    } catch {
+      // transient network error
+    }
+  };
+
+  const handleDeliverOrder = async (orderId: string, verifiedCode?: string) => {
+    const code = verifiedCode || activeUmbrella.securityCode || '4321';
+    try {
+      const res = await operationsApiClient.deliverOrder({
+        kioskId: activeKiosk.id,
+        orderId,
+        securityCode: code,
+      });
+
+      if (!res.success || !res.data) {
+        setGlobalAlert({
+          id: String(Date.now()),
+          title: 'Entrega Não Autorizada',
+          message: res.errorMessage || 'Código PIN incorreto. Solicite ao cliente na areia.',
+          type: 'alert',
+        });
+        return;
+      }
+
+      const deliveredOrder = res.data;
+      setKiosks((prev) =>
+        prev.map((k) => {
+          if (k.id !== activeKiosk.id) return k;
+          return {
+            ...k,
+            orders: k.orders.map((o) => (o.id === orderId ? deliveredOrder : o)),
+          };
+        })
+      );
+
+      setGlobalAlert({
+        id: String(Date.now()),
+        title: 'Pedido Entregue no Guarda-Sol!',
+        message: `Código PIN verificado com sucesso pelo atendente na areia. Bom apetite!`,
+        type: 'success',
+        sourceApp: 'quiosque',
+        actionTargetApp: 'cliente',
+        actionLabel: 'Ver no Cliente',
+      });
+    } catch {
+      // transient network error
+    }
+  };
+
+  const handleToggleMenuStock = async (menuItemId: string) => {
+    const currentItem = activeKiosk.menu.find((m) => m.id === menuItemId);
+    if (!currentItem) return;
+    const targetStock = !currentItem.inStock;
+
+    try {
+      const res = await operationsApiClient.updateMenuItemStock(
+        activeKiosk.id,
+        menuItemId,
+        targetStock
+      );
+      if (res.success) {
+        setKiosks((prev) =>
+          prev.map((k) => {
+            if (k.id !== activeKiosk.id) return k;
+            return {
+              ...k,
+              menu: k.menu.map((item) =>
+                item.id === menuItemId ? { ...item, inStock: targetStock } : item
+              ),
+            };
+          })
+        );
+      }
+    } catch {
+      // transient network error
+    }
+  };
+
+
+  const handleUpdateMonetization = (
+    kioskId: string,
+    model: 'fixed' | 'percentage',
+    commissionPercentage: number,
+    monthlyGrowthPercent: number
+  ) => {
+    setKiosks((prev) =>
+      prev.map((k) =>
+        k.id === kioskId
+          ? {
+              ...k,
+              monetizationModel: model,
+              commissionPercentage,
+              monthlyGrowthPercent,
+            }
+          : k
+      )
+    );
+  };
+
+  const handleAcceptBillClosing = (umbrellaNumber: number, attendantId: string) => {
+    const attendant = activeKiosk.attendants?.find((a) => a.id === attendantId);
+    const attendantName = attendant?.name || 'Tiago Silva';
+
+    setKiosks((prev) =>
+      prev.map((k) => {
+        if (k.id !== activeKiosk.id) return k;
+
+        const updatedAttendants = (k.attendants || []).map((a) =>
+          a.id === attendantId
+            ? { ...a, isAvailable: false, assignedUmbrella: umbrellaNumber }
+            : a
+        );
+
+        const umbrellas = k.umbrellas ?? [];
+        const updatedUmbrellas = umbrellas.map((u) => {
+          if (u.umbrellaNumber !== umbrellaNumber || !u.billClosing) return u;
+          return {
+            ...u,
+            billClosing: {
+              ...u.billClosing,
+              status: 'aceito_em_deslocamento' as const,
+              attendantName,
+              attendantId,
+              acceptedAt: new Date().toLocaleTimeString('pt-BR', {
+                hour: '2-digit',
+                minute: '2-digit',
+              }),
+              estimatedMinutes: 2,
+            },
+          };
+        });
+
+        return {
+          ...k,
+          attendants: updatedAttendants,
+          umbrellas: updatedUmbrellas,
+        };
+      })
+    );
+
+    // Notify client:
+    setGlobalAlert({
+      id: String(Date.now()),
+      title: 'Fechamento Aceito pelo Quiosque!',
+      message: `O atendente ${attendantName} já está se deslocando até o Guarda-Sol #${umbrellaNumber} com a maquininha do quiosque para efetuar a cobrança na areia.`,
+      type: 'success',
+      umbrellaNumber,
+      sourceApp: 'quiosque',
+      actionTargetApp: 'cliente',
+      actionTab: 'account',
+      actionLabel: 'Ver no appPraiaPay_Cliente',
+    });
+  };
+
+  const handleFinalizeBillClosing = (
+    umbrellaNumber: number,
+    posDetails?: {
+      posAmountReceived?: number;
+      subtotal?: number;
+      posReconciled?: boolean;
+      securityCardCharged?: boolean;
+    }
+  ) => {
+    let alreadyFinalized = false;
+
+    setKiosks((prev) =>
+      prev.map((k) => {
+        if (k.id !== activeKiosk.id) return k;
+
+        const currentUmbrellas = k.umbrellas ?? [];
+        const targetUmb = currentUmbrellas.find((u) => u.umbrellaNumber === umbrellaNumber);
+
+        // Trava de idempotência estrita: se a comanda já foi encerrada e cobrada, não repete registros nem comissões
+        if (targetUmb?.billClosing?.status === 'cobrado_concluido') {
+          alreadyFinalized = true;
+          return k;
+        }
+
+        const assignedAttendantId = targetUmb?.billClosing?.attendantId;
+        const subtotal = posDetails?.subtotal || targetUmb?.billClosing?.subtotal || 0;
+        const tipIncluded = Boolean(targetUmb?.billClosing?.tipIncluded);
+        const tipAmount = tipIncluded ? targetUmb?.billClosing?.tipAmount || subtotal * 0.1 : 0;
+        const totalAmount = subtotal + tipAmount;
+        const posReceived = posDetails?.posAmountReceived ?? totalAmount;
+
+        // Registro isolado no Gateway Financeiro (comprovando cada venda com ID único e sem os 10% na comissão)
+        const saleId = targetUmb?.activeSaleId || `VND-20261014-U${umbrellaNumber}-${Math.floor(100 + Math.random() * 900)}`;
+        const idempotencyKey = `idem_close_u${umbrellaNumber}_${saleId}`;
+
+        // Persistência oficial no backend via transação SQLite (Fase 1 e 2)
+        operationsApiClient
+          .finalizeBillClosing({
+            kioskId: activeKiosk.id,
+            umbrellaNumber,
+            posAmountReceived: posReceived,
+            posDifference: Math.max(0, totalAmount - posReceived),
+            securityCardCharged: posDetails?.securityCardCharged,
+          })
+          .catch(() => {});
+
+        try {
+          getFinancialGateway().processPayment({
+            idempotencyKey,
+            saleId,
+            kioskId: k.id,
+            umbrellaNumber,
+            customerName: targetUmb?.customerName || 'Cliente PraiaPay',
+            customerPhone: targetUmb?.customerPhone || '(11) 98765-4321',
+            items: (k.orders ?? [])
+              .filter((o) => o.orderedBy.includes(`#${umbrellaNumber}`))
+              .map((o) => ({
+                id: o.menuItemId,
+                name: o.name,
+                quantity: o.quantity,
+                unitPrice: o.unitPrice,
+                subtotal: o.unitPrice * o.quantity,
+              })),
+            subtotal,
+            tipIncluded,
+            serviceFeeAmount: tipAmount,
+            totalAmount,
+            contractCommissionRate: k.commissionPercentage, // Padrão iniciando em 2.0%
+            posAmountReceived: posReceived,
+            cardToken: targetUmb?.cardToken,
+            chargeSecurityCardDifference: posDetails?.securityCardCharged,
+          });
+        } catch {
+          // gateway processed
+        }
+
+        const updatedAttendants = (k.attendants || []).map((a) =>
+          a.id === assignedAttendantId || a.assignedUmbrella === umbrellaNumber
+            ? { ...a, isAvailable: true, assignedUmbrella: undefined }
+            : a
+        );
+
+        // Libera o guarda-sol (status: 'Livre'), zera o cliente ativo e arquiva o fechamento conciliado
+        const updatedUmbrellas = currentUmbrellas.map((u) => {
+          if (u.umbrellaNumber !== umbrellaNumber) return u;
+          return {
+            ...u,
+            status: 'Livre' as const,
+            customerName: '',
+            customerPhone: '',
+            securityCode: '',
+            registeredDeviceId: undefined,
+            registeredDeviceLabel: undefined,
+            cardBrand: 'Mastercard',
+            cardLast4: '',
+            cardToken: undefined,
+            cardTokenVerified: false,
+            checkInTime: '',
+            activeSaleId: saleId,
+            billClosing: {
+              ...(u.billClosing || {
+                requestedAt: '',
+                subtotal,
+                tipIncluded,
+                tipAmount,
+                totalAmount,
+                peopleCount: 2,
+                amountPerPerson: totalAmount / 2,
+                paymentMethod: 'card_100' as const,
+              }),
+              status: 'cobrado_concluido' as const,
+              posAmountReceived: posReceived,
+              posReconciled: posDetails?.posReconciled ?? true,
+              posDifference: Math.max(0, totalAmount - posReceived),
+              securityCardCharged: posDetails?.securityCardCharged,
+              finalizedAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+            },
+          };
+        });
+
+        const prevDaily = k.dailyClosing || {
+          date: new Date().toLocaleDateString('pt-BR'),
+          daySalesSubtotal: 2450.0,
+          dayTipsCollected: 245.0,
+          commissionPercentage: k.commissionPercentage,
+          commissionDue: 2450.0 * (k.commissionPercentage / 100),
+          status: 'aberto' as const,
+          isAccessBlockedNextDay: false,
+        };
+
+        const newDaySubtotal = prevDaily.daySalesSubtotal + subtotal;
+        const newCommission = newDaySubtotal * (k.commissionPercentage / 100);
+
+        return {
+          ...k,
+          occupiedUmbrellas: Math.max(0, k.occupiedUmbrellas - 1),
+          attendants: updatedAttendants,
+          umbrellas: updatedUmbrellas,
+          dailyClosing: {
+            ...prevDaily,
+            daySalesSubtotal: newDaySubtotal,
+            dayTipsCollected: prevDaily.dayTipsCollected + tipAmount,
+            commissionDue: newCommission,
+          },
+        };
+      })
+    );
+
+    if (alreadyFinalized) return;
+
+    setGlobalAlert({
+      id: String(Date.now()),
+      title: 'Cobrança Realizada na Maquininha do Quiosque!',
+      message: `Comanda do Guarda-Sol #${umbrellaNumber} encerrada com identificador único. Base de cálculo registrada estritamente sem os 10% de serviço.`,
+      type: 'info',
+      umbrellaNumber,
+      sourceApp: 'quiosque',
+      actionTargetApp: 'cliente',
+      actionTab: 'account',
+      actionLabel: 'Ver Recibo do Cliente',
+    });
+  };
+
+  const handleDailyClosing = (
+    kioskId: string,
+    action: 'encerrar_dia' | 'pagar_comissao' | 'simular_bloqueio_dia_seguinte' | 'desbloquear'
+  ) => {
+    // Se for pagamento de comissão, aciona o módulo financeiro isolado
+    if (action === 'pagar_comissao') {
+      const targetKiosk = kiosks.find((k) => k.id === kioskId) || activeKiosk;
+      const dueAmount = targetKiosk.dailyClosing?.commissionDue || 49.0;
+      getFinancialGateway().transferDailyCommission(
+        kioskId,
+        dueAmount,
+        'financeiro@praiapay.com.br'
+      );
+    }
+
+    setKiosks((prev) =>
+      prev.map((k) => {
+        if (k.id !== kioskId) return k;
+
+        const currentClosing = k.dailyClosing || {
+          date: new Date().toLocaleDateString('pt-BR'),
+          daySalesSubtotal: 2450.0,
+          dayTipsCollected: 245.0,
+          commissionPercentage: k.commissionPercentage,
+          commissionDue: 2450.0 * (k.commissionPercentage / 100),
+          status: 'aberto' as const,
+          isAccessBlockedNextDay: false,
+        };
+
+        if (action === 'encerrar_dia') {
+          return {
+            ...k,
+            dailyClosing: {
+              ...currentClosing,
+              status: 'encerrado_pendente_repasso' as const,
+              isAccessBlockedNextDay: false,
+            },
+          };
+        } else if (action === 'pagar_comissao') {
+          return {
+            ...k,
+            dailyClosing: {
+              ...currentClosing,
+              status: 'comissao_transferida' as const,
+              transferredAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+              pixTransactionId: `PIX-PRAIA-${Math.floor(100000 + Math.random() * 900000)}`,
+              isAccessBlockedNextDay: false,
+            },
+          };
+        } else if (action === 'simular_bloqueio_dia_seguinte') {
+          return {
+            ...k,
+            dailyClosing: {
+              ...currentClosing,
+              status: 'bloqueado_inadimplente' as const,
+              isAccessBlockedNextDay: true,
+            },
+          };
+        } else if (action === 'desbloquear') {
+          return {
+            ...k,
+            dailyClosing: {
+              ...currentClosing,
+              status: 'comissao_transferida' as const,
+              transferredAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+              pixTransactionId: `PIX-REGULARIZADO-${Math.floor(100000 + Math.random() * 900000)}`,
+              isAccessBlockedNextDay: false,
+            },
+          };
+        }
+        return k;
+      })
+    );
+  };
+
+  const handleToggleAttendantAvailability = (kioskId: string, attendantId: string) => {
+    setKiosks((prev) =>
+      prev.map((k) => {
+        if (k.id !== kioskId) return k;
+        return {
+          ...k,
+          attendants: (k.attendants || []).map((a) =>
+            a.id === attendantId ? { ...a, isAvailable: !a.isAvailable } : a
+          ),
+        };
+      })
+    );
+  };
+
+  // Quick simulator helpers for fast testing:
+  const handleQuickOrderSimulation = () => {
+    handlePlaceOrder({
+      menuItemId: 'item-coco-gelado',
+      name: 'Água de Coco Gelada',
+      quantity: 2,
+      unitPrice: 12.0,
+      notes: 'Bem gelada com canudo',
+      orderedBy: `Guarda-Sol #${activeUmbrella.umbrellaNumber}`,
+      orderedVia: 'Teclado',
+      status: 'Aguardando Aceite',
+      estimatedMinutes: 5,
+    });
+  };
+
+  const handlePlaceMultipleSimulatedOrders = () => {
+    const timeNow = new Date().toLocaleTimeString('pt-BR', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+
+    const order1: OrderItemEntry = {
+      id: `ORD-${Math.floor(100 + Math.random() * 900)}`,
+      menuItemId: 'item-moqueca-camarao',
+      name: 'Moqueca de Camarão Rosa e Badejo',
+      quantity: 1,
+      unitPrice: 185.0,
+      notes: 'Pirão bem caprichado e sem coentro',
+      orderedBy: 'Guarda-Sol #14 · Gabriel',
+      orderedVia: 'Teclado',
+      status: 'Aguardando Aceite',
+      estimatedMinutes: 25,
+      timestamp: timeNow,
+      umbrellaNumber: 14,
+    };
+
+    const order2: OrderItemEntry = {
+      id: `ORD-${Math.floor(100 + Math.random() * 900)}`,
+      menuItemId: 'item-pastel-siri',
+      name: 'Quarteto de Pastéis de Siri',
+      quantity: 2,
+      unitPrice: 42.0,
+      notes: 'Limão extra e molho de pimenta à parte',
+      orderedBy: 'Guarda-Sol #07 · Família Silva',
+      orderedVia: 'Voz',
+      status: 'Aguardando Aceite',
+      estimatedMinutes: 15,
+      timestamp: timeNow,
+      umbrellaNumber: 7,
+    };
+
+    playBeachAlertSound();
+    setLatestNewOrder(order2);
+
+    setKiosks((prev) =>
+      prev.map((k) => {
+        if (k.id !== activeKiosk.id) return k;
+        return {
+          ...k,
+          activeOrdersCount: (k.activeOrdersCount || 0) + 2,
+          orders: [order2, order1, ...(k.orders ?? [])],
+        };
+      })
+    );
+
+    setGlobalAlert({
+      id: String(Date.now()),
+      title: '2 Pedidos Simultâneos Recebidos!',
+      message: 'Moqueca (GS #14) e Pastéis de Siri (GS #07) na fila de chegada aguardando decisão por ordem de chegada.',
+      type: 'info',
+      sourceApp: 'cliente',
+      actionTargetApp: 'quiosque',
+      actionLabel: 'Ver Fila no Quiosque',
+    });
+  };
+
+  const handleQuickClosingSimulation = () => {
+    const subtotal = (activeKiosk.orders ?? []).reduce((acc, i) => acc + i.unitPrice * i.quantity, 0) || 120.0;
+    const tip = subtotal * 0.1;
+    handleUpdateUmbrella({
+      ...activeUmbrella,
+      status: 'Confirmado pelo Quiosque',
+      billClosing: {
+        requestedAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+        subtotal,
+        tipIncluded: true,
+        tipAmount: tip,
+        totalAmount: subtotal + tip,
+        peopleCount: 4,
+        amountPerPerson: (subtotal + tip) / 4,
+        paymentMethod: 'card_100',
+        status: 'solicitado',
+      },
+    });
+  };
+
+  return (
+    <div className="min-h-screen bg-[#070B14] text-slate-100 flex flex-col items-center justify-start p-0 sm:py-4 selection:bg-[#0284C7]/20 font-sans">
+      {/* ========================================================================= */}
+      {/* BARRA SUPERIOR PRINCIPAL: SELETOR DE APLICATIVOS (CLIENTE vs QUIOSQUE vs DUPLO) */}
+      {/* ========================================================================= */}
+      <div className="w-full max-w-6xl px-3 sm:px-4 mb-3 shrink-0">
+        <div className="bg-slate-900/95 border border-slate-800 rounded-2xl p-2 sm:p-2.5 shadow-xl backdrop-blur-md flex flex-col md:flex-row items-center justify-between gap-2.5">
+          {/* Logo & Seletor de Aplicativos com Nome Exato */}
+          <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 shrink-0 px-1">
+              Aplicativos:
+            </span>
+
+            {/* Botão 1: appPraiaPay_Cliente */}
+            <button
+              type="button"
+              onClick={() => handleSelectAppMode('cliente')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all shadow-xs ${
+                appMode === 'cliente'
+                  ? 'bg-gradient-to-r from-sky-500 to-cyan-500 text-white shadow-sky-500/20 ring-2 ring-sky-400/50'
+                  : 'bg-slate-800/80 hover:bg-slate-800 text-slate-300 hover:text-white'
+              }`}
+            >
+              <UmbrellaIcon className="w-3.5 h-3.5" />
+              <span>appPraiaPay_Cliente</span>
+              <span className="text-[10px] py-0.5 px-1.5 rounded-md bg-white/20 text-white font-mono">
+                Cliente
+              </span>
+            </button>
+
+            {/* Botão 2: appPraiaPay_Quiosque */}
+            <button
+              type="button"
+              onClick={() => handleSelectAppMode('quiosque')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all shadow-xs ${
+                appMode === 'quiosque'
+                  ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950 shadow-amber-500/20 ring-2 ring-amber-400/50'
+                  : 'bg-slate-800/80 hover:bg-slate-800 text-slate-300 hover:text-white'
+              }`}
+            >
+              <Store className="w-3.5 h-3.5" />
+              <span>appPraiaPay_Quiosque</span>
+              <span className="text-[10px] py-0.5 px-1.5 rounded-md bg-slate-950/30 text-slate-950 font-mono font-bold">
+                Quiosque
+              </span>
+            </button>
+
+            {/* Botão 3: Teste Integrado Lado a Lado (Split) */}
+            <button
+              type="button"
+              onClick={() => handleSelectAppMode('split')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all shadow-xs ${
+                appMode === 'split'
+                  ? 'bg-gradient-to-r from-indigo-500 to-purple-600 text-white shadow-indigo-500/20 ring-2 ring-indigo-400/50'
+                  : 'bg-slate-800/80 hover:bg-slate-800 text-slate-300 hover:text-white'
+              }`}
+            >
+              <Columns className="w-3.5 h-3.5" />
+              <span>⚡ Teste Lado a Lado (Cliente + Quiosque)</span>
+            </button>
+          </div>
+
+          {/* Ferramentas de Teste e Dispositivos */}
+          <div className="flex items-center gap-2 shrink-0 w-full md:w-auto justify-end">
+            {/* Alternador de Sistema Operacional (iPhone vs Android) */}
+            <div className="flex items-center bg-slate-950 border border-slate-800 rounded-lg p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setDeviceMode('iphone')}
+                className={`flex items-center gap-1 px-2 py-1 rounded-md transition-all ${
+                  deviceMode === 'iphone'
+                    ? 'bg-sky-600 text-white font-semibold'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Apple className="w-3 h-3" />
+                <span>iOS</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setDeviceMode('android')}
+                className={`flex items-center gap-1 px-2 py-1 rounded-md transition-all ${
+                  deviceMode === 'android'
+                    ? 'bg-emerald-600 text-white font-semibold'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Smartphone className="w-3 h-3" />
+                <span>Android</span>
+              </button>
+            </div>
+
+            {/* Botão de Fechar Todas as Comandas para Novos Testes */}
+            <button
+              type="button"
+              onClick={handleCloseAllComandas}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/20 text-rose-300 hover:bg-rose-500/30 hover:text-white text-xs font-bold border border-rose-500/30 transition-all shadow-xs active:scale-95"
+              title="Fechar todas as comandas e zerar mesas para novos testes"
+            >
+              <RotateCcw className="w-3.5 h-3.5 text-rose-400" />
+              <span>Fechar Todas as Comandas</span>
+            </button>
+
+            {/* Botão de Teste Rápido de 2 Pedidos Simultâneos */}
+            <button
+              type="button"
+              onClick={handlePlaceMultipleSimulatedOrders}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 text-amber-300 hover:bg-amber-500/30 hover:text-white text-xs font-bold border border-amber-500/30 transition-all shadow-xs active:scale-95"
+              title="Simular 2 pedidos simultâneos chegando na cozinha por ordem de chegada"
+            >
+              <Bell className="w-3.5 h-3.5 text-amber-400" />
+              <span>+ 2 Pedidos Simultâneos</span>
+            </button>
+
+            {/* Testar em Celular Real via QR Code */}
+            <button
+              type="button"
+              onClick={() => setIsTestModalOpen(true)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-sky-500/20 text-sky-400 hover:bg-sky-500/30 hover:text-white text-xs font-semibold border border-sky-500/30 transition-all"
+            >
+              <QrCode className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">QR Code Celular Real</span>
+            </button>
+
+            {/* Alternar Moldura de Celular vs Tela Cheia */}
+            <button
+              type="button"
+              onClick={() => setShowDeviceFrame(!showDeviceFrame)}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+              title={showDeviceFrame ? 'Ver em tela cheia' : 'Ver em moldura de celular'}
+            >
+              <Monitor className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Barra de Ações Rápidas de Teste Interativo */}
+        <div className="mt-2 bg-slate-900/60 border border-slate-800/80 rounded-xl px-3 py-1.5 flex flex-wrap items-center justify-between text-xs gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-slate-300">
+            <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span className="text-[11px] font-semibold text-slate-300">Ações Rápidas:</span>
+            
+            <button
+              type="button"
+              onClick={handleCloseAllComandas}
+              className="px-2.5 py-0.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-bold text-[10px] flex items-center gap-1 shadow-xs transition-all active:scale-95"
+              title="Fechar e zerar todas as comandas de todos os quiosques para novos testes"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Zerar / Fechar Comandas</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleQuickOrderSimulation}
+              className="px-2 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 text-sky-300 font-medium text-[10px] border border-slate-700"
+            >
+              + Pedido Teste na Areia
+            </button>
+            <button
+              type="button"
+              onClick={handleQuickClosingSimulation}
+              className="px-2 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 text-amber-300 font-medium text-[10px] border border-slate-700"
+            >
+              Pedir Fechamento com Divisão
+            </button>
+            <button
+              type="button"
+              onClick={() => handleDailyClosing(activeKiosk.id, 'simular_bloqueio_dia_seguinte')}
+              className="px-2 py-0.5 rounded-md bg-red-950/60 hover:bg-red-900 text-red-300 font-medium text-[10px] border border-red-800/60"
+            >
+              Simular Bloqueio do Quiosque
+            </button>
+            <button
+              type="button"
+              onClick={() => handleDailyClosing(activeKiosk.id, 'desbloquear')}
+              className="px-2 py-0.5 rounded-md bg-emerald-950/60 hover:bg-emerald-900 text-emerald-300 font-medium text-[10px] border border-emerald-800/60"
+            >
+              Desbloquear Quiosque
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (appMode === 'cliente') {
+                  handleSelectAppMode('quiosque');
+                }
+                setKioskInitialScreen('novo_cadastro');
+              }}
+              className="px-2.5 py-0.5 rounded-md bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-black text-[10px] shadow-sm flex items-center gap-1 active:scale-95 cursor-pointer"
+              title="Abrir o Passo a Passo completo de Cadastramento de Novo Quiosque"
+            >
+              <Sparkles className="w-3 h-3 text-slate-950 stroke-[2.5]" />
+              <span>+ Cadastrar Novo Quiosque</span>
+            </button>
+          </div>
+
+          <div className="text-[11px] text-slate-400 flex items-center gap-1.5 font-mono">
+            <span>Quiosque Ativo:</span>
+            <span className="font-bold text-white">{activeKiosk.name}</span>
+            <span>·</span>
+            <span>GS #{activeUmbrella.umbrellaNumber}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Floating Real-Time Cross-App Alert Toast */}
+      {globalAlert && (
+        <div className="w-full max-w-lg mx-auto px-4 mb-3 z-40 animate-fade-in">
+          <div className="p-3 rounded-2xl bg-slate-900 text-white shadow-2xl border border-slate-700 flex items-start gap-3">
+            <div
+              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                globalAlert.type === 'alert'
+                  ? 'bg-amber-500 text-slate-950 animate-bounce'
+                  : globalAlert.type === 'success'
+                  ? 'bg-emerald-500 text-slate-950'
+                  : 'bg-sky-500 text-slate-950'
+              }`}
+            >
+              {globalAlert.type === 'alert' ? (
+                <Bell className="w-4 h-4" />
+              ) : globalAlert.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4" />
+              ) : (
+                <Footprints className="w-4 h-4" />
+              )}
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-1">
+                <span className="font-bold text-xs text-white truncate">
+                  {globalAlert.title}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setGlobalAlert(null)}
+                  className="text-slate-400 hover:text-white p-0.5"
+                  aria-label="Fechar notificação"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-300 mt-0.5 leading-snug">
+                {globalAlert.message}
+              </p>
+              {globalAlert.actionTargetApp && (
+                <div className="mt-2 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (globalAlert.actionTargetApp && appMode !== 'split') {
+                        handleSelectAppMode(globalAlert.actionTargetApp);
+                      }
+                      if (globalAlert.actionTab) {
+                        setClientActiveTab(globalAlert.actionTab as ClientMobileTab);
+                      }
+                      setGlobalAlert(null);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-[10px] font-bold transition-colors"
+                  >
+                    <span>{globalAlert.actionLabel || 'Ver no App'}</span>
+                    <ArrowRight className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* CORPO DE APRESENTAÇÃO DOS APLICATIVOS (MODO ÚNICO OU MODO SPLIT LADO A LADO) */}
+      {/* ========================================================================= */}
+      <div className="w-full flex-1 flex flex-col items-center justify-center">
+        {/* ========================================================================= */}
+        {/* MODO 1: APENAS appPraiaPay_Cliente                                        */}
+        {/* ========================================================================= */}
+        {appMode === 'cliente' && (
+          <div className="w-full flex flex-col items-center justify-center">
+            <div
+              className={`w-full bg-[#F8FAFC] text-slate-900 relative flex flex-col transition-all overflow-hidden ${
+                showDeviceFrame
+                  ? deviceMode === 'iphone'
+                    ? 'sm:max-w-[412px] sm:h-[880px] sm:rounded-[52px] sm:border-[10px] sm:border-slate-800 sm:shadow-2xl sm:shadow-black/70 sm:ring-1 sm:ring-slate-700/50'
+                    : 'sm:max-w-[412px] sm:h-[880px] sm:rounded-[44px] sm:border-[10px] sm:border-slate-800 sm:shadow-2xl sm:shadow-black/70'
+                  : 'max-w-md min-h-screen'
+              }`}
+            >
+              <AppPraiaPayCliente
+                kiosk={activeKiosk}
+                activeUmbrella={activeUmbrella}
+                currentDeviceId={currentDeviceId}
+                deviceMode={deviceMode}
+                onUpdateUmbrella={handleUpdateUmbrella}
+                onReleaseUmbrella={handleReleaseUmbrella}
+                onConfirmByKiosk={handleConfirmUmbrellaByKiosk}
+                onPlaceOrder={handlePlaceOrder}
+                onAcceptOrder={handleAcceptOrder}
+                onDeliverOrder={handleDeliverOrder}
+                onToggleMenuStock={handleToggleMenuStock}
+                onSwitchDevice={handleSwitchDevice}
+                onOpenTestModal={() => setIsTestModalOpen(true)}
+                externalActiveTab={clientActiveTab}
+                onTabChange={setClientActiveTab}
+                deniedAlertOrder={deniedAlertOrder}
+                onClearDeniedAlertOrder={() => setDeniedAlertOrder(null)}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* ========================================================================= */}
+        {/* MODO 2: APENAS appPraiaPay_Quiosque                                        */}
+        {/* ========================================================================= */}
+        {appMode === 'quiosque' && (
+          <div className="w-full flex flex-col items-center justify-center">
+            <div
+              className={`w-full bg-[#F8FAFC] text-slate-900 relative flex flex-col transition-all overflow-hidden ${
+                showDeviceFrame
+                  ? deviceMode === 'iphone'
+                    ? 'sm:max-w-[420px] sm:h-[880px] sm:rounded-[52px] sm:border-[10px] sm:border-slate-800 sm:shadow-2xl sm:shadow-black/70 sm:ring-1 sm:ring-slate-700/50'
+                    : 'sm:max-w-[420px] sm:h-[880px] sm:rounded-[44px] sm:border-[10px] sm:border-slate-800 sm:shadow-2xl sm:shadow-black/70'
+                  : 'max-w-xl min-h-screen'
+              }`}
+            >
+              <AppPraiaPayQuiosque
+                kiosks={kiosks}
+                activeKiosk={activeKiosk}
+                deviceMode={deviceMode}
+                onSelectKiosk={handleSelectKiosk}
+                onUpdateKiosk={handleUpdateKiosk}
+                onRegisterNewKiosk={handleRegisterNewKiosk}
+                onUpdateMenu={handleUpdateMenu}
+                onUpdateTotalUmbrellas={handleUpdateTotalUmbrellas}
+                onConfirmUmbrella={handleConfirmUmbrellaByKiosk}
+                onReleaseUmbrella={handleReleaseUmbrella}
+                onAcceptOrder={handleAcceptOrder}
+                onDenyOrder={handleDenyOrder}
+                onDeliverOrder={handleDeliverOrder}
+                onToggleMenuStock={handleToggleMenuStock}
+                onUpdateMonetization={handleUpdateMonetization}
+                onAcceptBillClosing={handleAcceptBillClosing}
+                onFinalizeBillClosing={handleFinalizeBillClosing}
+                onToggleAttendantAvailability={handleToggleAttendantAvailability}
+                onDailyClosing={handleDailyClosing}
+                onCloseAllComandas={handleCloseAllComandas}
+                onOpenTestModal={() => setIsTestModalOpen(true)}
+                latestNewOrder={latestNewOrder}
+                onClearLatestNewOrder={() => setLatestNewOrder(null)}
+                onSelectUmbrella={(num) => setSelectedUmbrellaNumber(num)}
+                onPlaceMultipleSimulatedOrders={handlePlaceMultipleSimulatedOrders}
+                initialScreen={kioskInitialScreen}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* ========================================================================= */}
+        {/* MODO 3: TESTE INTEGRADO LADO A LADO (SPLIT SCREEN SIMULTÂNEO)             */}
+        {/* Permite testar pedidos, fechamento, divisão e reconciliação em tempo real! */}
+        {/* ========================================================================= */}
+        {appMode === 'split' && (
+          <div className="w-full max-w-6xl px-2 sm:px-4 flex flex-col lg:flex-row items-center lg:items-start justify-center gap-6">
+            {/* COLUNA ESQUERDA: Celular do Cliente (appPraiaPay_Cliente) */}
+            <div className="w-full max-w-[412px] flex flex-col items-center">
+              <div className="w-full flex items-center justify-between mb-2 px-3 text-xs text-sky-400 font-bold">
+                <div className="flex items-center gap-1.5">
+                  <UmbrellaIcon className="w-4 h-4 text-sky-400" />
+                  <span>appPraiaPay_Cliente</span>
+                </div>
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/30">
+                  📱 Celular do Cliente
+                </span>
+              </div>
+
+              <div
+                className={`w-full bg-[#F8FAFC] text-slate-900 relative flex flex-col overflow-hidden sm:h-[850px] ${
+                  showDeviceFrame
+                    ? deviceMode === 'iphone'
+                      ? 'sm:rounded-[48px] sm:border-[8px] sm:border-slate-800 sm:shadow-2xl sm:shadow-black/60'
+                      : 'sm:rounded-[40px] sm:border-[8px] sm:border-slate-800 sm:shadow-2xl sm:shadow-black/60'
+                    : 'rounded-2xl border border-slate-700'
+                }`}
+              >
+                <AppPraiaPayCliente
+                  kiosk={activeKiosk}
+                  activeUmbrella={activeUmbrella}
+                  currentDeviceId={currentDeviceId}
+                  deviceMode={deviceMode}
+                  onUpdateUmbrella={handleUpdateUmbrella}
+                  onReleaseUmbrella={handleReleaseUmbrella}
+                  onConfirmByKiosk={handleConfirmUmbrellaByKiosk}
+                  onPlaceOrder={handlePlaceOrder}
+                  onAcceptOrder={handleAcceptOrder}
+                  onDeliverOrder={handleDeliverOrder}
+                  onToggleMenuStock={handleToggleMenuStock}
+                  onSwitchDevice={handleSwitchDevice}
+                  onOpenTestModal={() => setIsTestModalOpen(true)}
+                  externalActiveTab={clientActiveTab}
+                  onTabChange={setClientActiveTab}
+                  deniedAlertOrder={deniedAlertOrder}
+                  onClearDeniedAlertOrder={() => setDeniedAlertOrder(null)}
+                />
+              </div>
+            </div>
+
+            {/* PONTE DE INTERAÇÃO & INDICADOR DE SINCRONIZAÇÃO EM TEMPO REAL */}
+            <div className="hidden lg:flex flex-col items-center justify-center pt-48 gap-3 shrink-0 text-center w-24">
+              <div className="w-10 h-10 rounded-full bg-gradient-to-tr from-sky-500 to-amber-500 flex items-center justify-center text-slate-950 font-bold shadow-lg shadow-sky-500/20 animate-pulse">
+                <Zap className="w-5 h-5 text-white" />
+              </div>
+              <div className="text-[10px] font-bold text-slate-400 uppercase tracking-widest leading-tight">
+                Tempo Real
+              </div>
+              <p className="text-[10px] text-slate-500 leading-tight">
+                Ações no Cliente refletem no Quiosque
+              </p>
+            </div>
+
+            {/* COLUNA DIREITA: Terminal do Quiosque (appPraiaPay_Quiosque) */}
+            <div className="w-full max-w-[412px] flex flex-col items-center">
+              <div className="w-full flex items-center justify-between mb-2 px-3 text-xs text-amber-400 font-bold">
+                <div className="flex items-center gap-1.5">
+                  <Store className="w-4 h-4 text-amber-400" />
+                  <span>appPraiaPay_Quiosque</span>
+                </div>
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                  🏪 Terminal / PDV
+                </span>
+              </div>
+
+              <div
+                className={`w-full bg-[#F8FAFC] text-slate-900 relative flex flex-col overflow-hidden sm:h-[850px] ${
+                  showDeviceFrame
+                    ? deviceMode === 'iphone'
+                      ? 'sm:rounded-[48px] sm:border-[8px] sm:border-slate-800 sm:shadow-2xl sm:shadow-black/60'
+                      : 'sm:rounded-[40px] sm:border-[8px] sm:border-slate-800 sm:shadow-2xl sm:shadow-black/60'
+                    : 'rounded-2xl border border-slate-700'
+                }`}
+              >
+                <AppPraiaPayQuiosque
+                  kiosks={kiosks}
+                  activeKiosk={activeKiosk}
+                  deviceMode={deviceMode}
+                  onSelectKiosk={handleSelectKiosk}
+                  onUpdateKiosk={handleUpdateKiosk}
+                  onRegisterNewKiosk={handleRegisterNewKiosk}
+                  onUpdateMenu={handleUpdateMenu}
+                  onUpdateTotalUmbrellas={handleUpdateTotalUmbrellas}
+                  onConfirmUmbrella={handleConfirmUmbrellaByKiosk}
+                  onReleaseUmbrella={handleReleaseUmbrella}
+                  onAcceptOrder={handleAcceptOrder}
+                  onDenyOrder={handleDenyOrder}
+                  onDeliverOrder={handleDeliverOrder}
+                  onToggleMenuStock={handleToggleMenuStock}
+                  onUpdateMonetization={handleUpdateMonetization}
+                  onAcceptBillClosing={handleAcceptBillClosing}
+                  onFinalizeBillClosing={handleFinalizeBillClosing}
+                  onToggleAttendantAvailability={handleToggleAttendantAvailability}
+                  onDailyClosing={handleDailyClosing}
+                  onCloseAllComandas={handleCloseAllComandas}
+                  onOpenTestModal={() => setIsTestModalOpen(true)}
+                  latestNewOrder={latestNewOrder}
+                  onClearLatestNewOrder={() => setLatestNewOrder(null)}
+                  onSelectUmbrella={(num) => setSelectedUmbrellaNumber(num)}
+                  onPlaceMultipleSimulatedOrders={handlePlaceMultipleSimulatedOrders}
+                  initialScreen={kioskInitialScreen}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Universal Real Device Testing & QR Modal (iPhone + Android + App Selector) */}
+      <DeviceTestModal
+        isOpen={isTestModalOpen}
+        onClose={() => setIsTestModalOpen(false)}
+        initialPlatform={deviceMode}
+        initialApp={appMode}
+      />
+    </div>
+  );
+}

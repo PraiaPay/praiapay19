@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="oceanGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#0369A1"/>
+    </linearGradient>
+    <linearGradient id="sunGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#oceanGrad)"/>
+  <!-- Beach umbrella silhouette -->
+  <path d="M256 120 C180 120 140 180 130 220 C170 205 210 215 256 195 C302 215 342 205 382 220 C372 180 332 120 256 120 Z" fill="#FFFFFF"/>
+  <path d="M256 120 C225 120 205 160 195 210 C215 205 235 200 256 195 C277 200 297 205 317 210 C307 160 287 120 256 120 Z" fill="url(#sunGrad)"/>
+  <!-- Umbrella pole & sand base -->
+  <path d="M251 195 L251 360 L240 360 C235 360 235 375 240 375 L272 375 C277 375 277 360 272 360 L261 360 L261 195 Z" fill="#FFFFFF"/>
+  <!-- Stylized wave -->
+  <path d="M120 390 C160 375 200 405 240 390 C280 375 320 405 360 390 C400 375 420 385 430 390" stroke="#FFFFFF" stroke-width="12" stroke-linecap="round" fill="none" opacity="0.8"/>
+</svg>

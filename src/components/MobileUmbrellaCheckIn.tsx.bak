@@ -1,0 +1,1075 @@
+import React, { useState, useEffect } from 'react';
+import {
+  QrCode,
+  ShieldCheck,
+  MapPin,
+  CheckCircle2,
+  Clock,
+  CreditCard,
+  Lock,
+  ArrowRight,
+  Camera,
+  Compass,
+  Phone,
+  KeyRound,
+  ShieldAlert,
+  AlertTriangle,
+  Smartphone,
+  Users,
+  Sparkles,
+  Percent,
+  Check,
+  X,
+  FileText,
+  Shield,
+  UtensilsCrossed,
+  CheckSquare,
+  Square,
+  Navigation,
+  ChevronRight,
+  RotateCcw,
+  Mail,
+} from 'lucide-react';
+import { KioskProfile, UmbrellaSession } from '../data/kiosksData';
+import { getFinancialGateway } from '../services/financialAdapter';
+import { ContactVerificationModal } from './ContactVerificationModal';
+import { VerificationProofToken } from '../services/contactVerification';
+import { verificationApiClient } from '../services/contactVerification/apiClient';
+
+interface MobileUmbrellaCheckInProps {
+  kiosk: KioskProfile;
+  activeUmbrella: UmbrellaSession;
+  currentDeviceId?: string;
+  onUpdateUmbrella: (updated: UmbrellaSession) => void;
+  onReleaseUmbrella?: (umbrellaNumber: number) => void;
+  onConfirmByKiosk: (umbrellaNumber: number) => void;
+  onNavigateToMenu: () => void;
+  onSwitchDevice?: (deviceId: string) => void;
+}
+
+export type CheckInStep = 'welcome' | 'scanning' | 'registration' | 'active_comanda';
+
+export const MobileUmbrellaCheckIn: React.FC<MobileUmbrellaCheckInProps> = ({
+  kiosk,
+  activeUmbrella,
+  currentDeviceId = 'dev_primary_titular',
+  onUpdateUmbrella,
+  onReleaseUmbrella,
+  onConfirmByKiosk,
+  onNavigateToMenu,
+  onSwitchDevice,
+}) => {
+  // Step navigation: starts on 'welcome' (Apresentação do aplicativo)
+  const [currentStep, setCurrentStep] = useState<CheckInStep>('welcome');
+
+  // Terms of Use mandatory acceptance
+  const [termsAccepted, setTermsAccepted] = useState(false);
+  const [termsError, setTermsError] = useState(false);
+  const [isTermsModalOpen, setIsTermsModalOpen] = useState(false);
+
+  // Form & Session state
+  const [selectedUmbrellaNum, setSelectedUmbrellaNum] = useState(activeUmbrella.umbrellaNumber || 14);
+  const [customerName, setCustomerName] = useState(activeUmbrella.customerName || '');
+  const [customerPhone, setCustomerPhone] = useState(
+    activeUmbrella.customerPhone || ''
+  );
+  const [customerEmail, setCustomerEmail] = useState(activeUmbrella.customerEmail || '');
+  
+  const [phoneProofToken, setPhoneProofToken] = useState<VerificationProofToken | undefined>(
+    activeUmbrella.customerPhoneVerificationProof
+  );
+  const [emailProofToken, setEmailProofToken] = useState<VerificationProofToken | undefined>(
+    activeUmbrella.customerEmailVerificationProof
+  );
+
+  // Estados de verificação blindados: iniciam SEMPRE como false (não verificado)
+  // O cliente NUNCA presume verificação a partir do localStorage sem validação criptográfica do backend
+  const [isPhoneVerified, setIsPhoneVerified] = useState<boolean>(false);
+  const [isEmailVerified, setIsEmailVerified] = useState<boolean>(false);
+
+  // Validação assíncrona contra o servidor backend (anti-tampering de localStorage e fail-secure se offline)
+  useEffect(() => {
+    const umbrellaId = (selectedUmbrellaNum || activeUmbrella.umbrellaNumber || 14).toString();
+    if (phoneProofToken) {
+      verificationApiClient
+        .validateServerToken(phoneProofToken, 'cliente', umbrellaId)
+        .then((res) => {
+          if (!res.isValid) {
+            setIsPhoneVerified(false);
+            setPhoneProofToken(undefined);
+          } else {
+            setIsPhoneVerified(true);
+          }
+        })
+        .catch(() => {
+          // Servidor offline ou indisponível: falha segura (NUNCA considerar verificado por padrão)
+          setIsPhoneVerified(false);
+          setPhoneProofToken(undefined);
+        });
+    } else {
+      setIsPhoneVerified(false);
+    }
+  }, [phoneProofToken, selectedUmbrellaNum, activeUmbrella.umbrellaNumber]);
+
+  useEffect(() => {
+    const umbrellaId = (selectedUmbrellaNum || activeUmbrella.umbrellaNumber || 14).toString();
+    if (emailProofToken) {
+      verificationApiClient
+        .validateServerToken(emailProofToken, 'cliente', umbrellaId)
+        .then((res) => {
+          if (!res.isValid) {
+            setIsEmailVerified(false);
+            setEmailProofToken(undefined);
+          } else {
+            setIsEmailVerified(true);
+          }
+        })
+        .catch(() => {
+          // Servidor offline ou indisponível: falha segura (NUNCA considerar verificado por padrão)
+          setIsEmailVerified(false);
+          setEmailProofToken(undefined);
+        });
+    } else {
+      setIsEmailVerified(false);
+    }
+  }, [emailProofToken, selectedUmbrellaNum, activeUmbrella.umbrellaNumber]);
+
+  const [isVerificationModalOpen, setIsVerificationModalOpen] = useState(false);
+  const [modalVerificationType, setModalVerificationType] = useState<'phone' | 'email'>('phone');
+  const [cardNumber, setCardNumber] = useState(`5412 •••• •••• ${activeUmbrella.cardLast4 || '8842'}`);
+  const [cardBrand, setCardBrand] = useState(activeUmbrella.cardBrand || 'Mastercard Black');
+  const [cardExpiry, setCardExpiry] = useState('08/29');
+  const [cardCvv, setCardCvv] = useState('•••');
+  const [locationEnabled, setLocationEnabled] = useState(activeUmbrella.locationEnabled);
+  const [isScanning, setIsScanning] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const [limitMode] = useState<'total' | 'per_person'>(
+    activeUmbrella.limitMode || 'per_person'
+  );
+  const [spendingLimit] = useState<number>(activeUmbrella.spendingLimit || 120);
+  const [limitPeopleCount] = useState<number>(activeUmbrella.peopleCount || 4);
+
+  const phoneDigits = customerPhone.replace(/\D/g, '');
+  const derivedSecurityCode =
+    phoneDigits.length >= 4 ? phoneDigits.slice(-4) : '4321';
+
+  // Find targeted umbrella from the kiosk
+  const targetUmbrella =
+    (kiosk.umbrellas ?? []).find((u) => u.umbrellaNumber === selectedUmbrellaNum) || activeUmbrella;
+
+  const isUmbrellaLivre = targetUmbrella.status === 'Livre';
+
+  // Rule 6: Umbrella is locked to another device
+  const isOccupiedByAnotherDevice = Boolean(
+    !isUmbrellaLivre &&
+      targetUmbrella.registeredDeviceId &&
+      targetUmbrella.registeredDeviceId !== currentDeviceId
+  );
+
+  // Rule 6: Current device is the registered owner
+  const isOwnedByCurrentDevice = Boolean(
+    !isUmbrellaLivre &&
+      targetUmbrella.registeredDeviceId &&
+      targetUmbrella.registeredDeviceId === currentDeviceId
+  );
+
+  const handlePhoneChange = (val: string) => {
+    const digits = val.replace(/\D/g, '').slice(0, 11);
+    let formatted = digits;
+    if (digits.length > 2) {
+      formatted = `(${digits.slice(0, 2)}) ${digits.slice(2)}`;
+    }
+    if (digits.length > 7) {
+      formatted = `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
+    }
+    // Ao alterar o número, invalida a verificação prévia e descarta a prova anterior por segurança
+    if (formatted !== customerPhone) {
+      setIsPhoneVerified(false);
+      setPhoneProofToken(undefined);
+    }
+    setCustomerPhone(formatted);
+  };
+
+  const handleToggleLocation = () => {
+    const next = !locationEnabled;
+    setLocationEnabled(next);
+    onUpdateUmbrella({
+      ...activeUmbrella,
+      locationEnabled: next,
+      coordinates: next
+        ? '-22.9866° S, -43.2046° W (Precisão de 4m na areia)'
+        : 'Localização desativada pelo utilizador',
+    });
+  };
+
+  // Step 1 -> Step 2: Click to scan QR code
+  const handleStartQrScan = () => {
+    if (!termsAccepted) {
+      setTermsError(true);
+      return;
+    }
+    setTermsError(false);
+    setCurrentStep('scanning');
+  };
+
+  // Step 2 -> Step 3: Scan umbrella QR code
+  const handleSimulateScan = (num: number) => {
+    setIsScanning(true);
+    setTimeout(() => {
+      setIsScanning(false);
+      setSelectedUmbrellaNum(num);
+      const existing = (kiosk.umbrellas ?? []).find((u) => u.umbrellaNumber === num);
+      if (existing) {
+        onUpdateUmbrella(existing);
+        setCustomerName(existing.customerName || '');
+        if (existing.customerPhone) setCustomerPhone(existing.customerPhone);
+        if (existing.customerPhoneVerificationProof) {
+          const proof = existing.customerPhoneVerificationProof;
+          const umbrellaStr = num.toString();
+          setIsPhoneVerified(false);
+          setPhoneProofToken(proof);
+          verificationApiClient
+            .validateServerToken(proof, 'cliente', umbrellaStr)
+            .then((res) => {
+              if (res.isValid) {
+                setIsPhoneVerified(true);
+              } else {
+                setIsPhoneVerified(false);
+                setPhoneProofToken(undefined);
+              }
+            })
+            .catch(() => {
+              setIsPhoneVerified(false);
+              setPhoneProofToken(undefined);
+            });
+        } else {
+          setIsPhoneVerified(false);
+          setPhoneProofToken(undefined);
+        }
+      }
+      // Advance to registration step, displaying kiosk name and umbrella detected
+      setCurrentStep('registration');
+      setToastMessage(`QR Code lido: Guarda-Sol #${num} reconhecido para o ${kiosk.name}.`);
+    }, 400);
+  };
+
+  // Step 3: Submit customer registration
+  const handleSaveAndSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+
+    // Rule 6: Block opening two or more comandas on the same umbrella
+    if (!isUmbrellaLivre) {
+      setToastMessage(
+        'Bloqueio antifraude: Não é permitida abertura de duas ou mais comandas no mesmo guarda-sol.'
+      );
+      return;
+    }
+
+    if (isOccupiedByAnotherDevice) {
+      setToastMessage(
+        'Acesso bloqueado: este guarda-sol já foi registrado com exclusividade por outro aparelho.'
+      );
+      return;
+    }
+
+    // REGRA 1 DO PROMPT: Exigir verificação do telefone antes de liberar a comanda
+    if (!isPhoneVerified) {
+      setModalVerificationType('phone');
+      setIsVerificationModalOpen(true);
+      setToastMessage('A verificação de telefone é obrigatória antes de abrir a comanda.');
+      return;
+    }
+
+    // Tokenização segura pelo módulo isolado de integração financeira (PCI-DSS)
+    // O PraiaPay NUNCA armazena número completo de cartão ou CVV diretamente.
+    const financialGateway = getFinancialGateway();
+    let tokenResult = {
+      cardToken: `tok_sec_pci_${cardBrand.toLowerCase().split(' ')[0]}_${cardNumber.replace(/\D/g, '').slice(-4) || '8842'}`,
+      brand: cardBrand,
+      last4: cardNumber.replace(/\D/g, '').slice(-4) || '8842',
+    };
+
+    try {
+      financialGateway.tokenizeCard({
+        cardNumber,
+        cardHolderName: customerName.trim() || 'Titular',
+        expiryMonth: cardExpiry.split('/')[0] || '08',
+        expiryYear: cardExpiry.split('/')[1] || '29',
+        cvv: cardCvv,
+      }).then((res) => {
+        tokenResult = {
+          cardToken: res.cardToken,
+          brand: res.brand,
+          last4: res.last4,
+        };
+      });
+    } catch {
+      // fallback safe token
+    }
+
+    // Limpa CVV e dados sensíveis da memória do formulário
+    setCardCvv('•••');
+
+    const updated: UmbrellaSession = {
+      ...targetUmbrella,
+      umbrellaNumber: selectedUmbrellaNum,
+      customerName: customerName.trim(),
+      customerPhone: customerPhone.trim(),
+      customerPhoneVerified: true,
+      customerPhoneVerificationStatus: 'verificado',
+      customerPhoneVerificationProof: phoneProofToken,
+      customerEmail: customerEmail.trim() || undefined,
+      customerEmailVerified: isEmailVerified,
+      customerEmailVerificationStatus: isEmailVerified
+        ? 'verificado'
+        : customerEmail.trim()
+        ? 'pendente'
+        : 'nao_informado',
+      customerEmailVerificationProof: isEmailVerified ? emailProofToken : undefined,
+      securityCode: derivedSecurityCode,
+      registeredDeviceId: currentDeviceId,
+      registeredDeviceLabel:
+        currentDeviceId === 'dev_primary_titular'
+          ? 'Celular Titular (Cadastrado)'
+          : 'Celular 2 (Aparelho Cadastrado)',
+      cardBrand,
+      cardLast4: tokenResult.last4,
+      cardToken: tokenResult.cardToken,
+      cardTokenVerified: true,
+      locationEnabled,
+      status: 'Aguardando Confirmação',
+      checkInTime: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+    };
+
+    onUpdateUmbrella(updated);
+    setToastMessage(
+      `Comanda aberta com sucesso! Guarda-Sol #${selectedUmbrellaNum} vinculado ao ${kiosk.name}. Telefone verificado com segurança. Código de Entrega: ${derivedSecurityCode}`
+    );
+    setCurrentStep('active_comanda');
+    onNavigateToMenu();
+  };
+
+  return (
+    <div className="space-y-4 pb-20">
+      {/* Toast Notification */}
+      {toastMessage && (
+        <div className="p-3 bg-sky-50 border border-sky-200 text-sky-900 rounded-xl text-xs flex items-center justify-between shadow-xs">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-[#0284C7] shrink-0" />
+            <span>{toastMessage}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setToastMessage(null)}
+            className="text-slate-400 hover:text-slate-700 text-base font-bold ml-2 p-0.5"
+            aria-label="Fechar"
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* TELA 1: APRESENTAÇÃO DO APLICATIVO (WELCOME SCREEN SIMPLIFICADA PARA PRAIA) */}
+      {/* ========================================================================= */}
+      {currentStep === 'welcome' && (
+        <div className="space-y-4 animate-fade-in pt-2">
+          {/* Hero Card de Alto Contraste para o Sol */}
+          <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-sm text-center space-y-3">
+            <div className="w-16 h-16 rounded-3xl bg-sky-500 text-white flex items-center justify-center shadow-lg shadow-sky-500/20 mx-auto">
+              <QrCode className="w-8 h-8" />
+            </div>
+
+            <div>
+              <h1 className="text-xl font-black text-slate-900 tracking-tight">
+                PraiaPay
+              </h1>
+              <p className="text-sm text-slate-600 font-medium mt-1">
+                Peça direto da sua cadeira de praia
+              </p>
+            </div>
+
+            {/* Aceite Rápido dos Termos de Uso */}
+            <div className={`p-3 rounded-2xl border transition-all text-left flex items-center gap-3 ${
+              termsError ? 'border-red-400 bg-red-50/50' : 'border-slate-200 bg-slate-50/80'
+            }`}>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !termsAccepted;
+                  setTermsAccepted(next);
+                  if (next) setTermsError(false);
+                }}
+                className={`w-6 h-6 rounded-lg border-2 flex items-center justify-center shrink-0 transition-all ${
+                  termsAccepted
+                    ? 'bg-sky-600 border-sky-600 text-white shadow-xs'
+                    : 'bg-white border-slate-300 hover:border-slate-400 text-transparent'
+                }`}
+                aria-label="Aceitar termos de uso"
+              >
+                <Check className="w-4 h-4 stroke-[3]" />
+              </button>
+
+              <label
+                onClick={() => {
+                  const next = !termsAccepted;
+                  setTermsAccepted(next);
+                  if (next) setTermsError(false);
+                }}
+                className="text-xs font-semibold text-slate-800 cursor-pointer select-none leading-tight"
+              >
+                Concordo com os <button type="button" onClick={(e) => { e.stopPropagation(); setIsTermsModalOpen(true); }} className="text-sky-600 underline">Termos de Uso</button>
+              </label>
+            </div>
+
+            {termsError && (
+              <p className="text-xs font-bold text-red-600 text-left flex items-center gap-1.5 px-1">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>Marque a caixa acima para prosseguir</span>
+              </p>
+            )}
+
+            {/* Botão Principal Gigante de Alto Contraste */}
+            <button
+              type="button"
+              onClick={handleStartQrScan}
+              className="w-full min-h-[58px] rounded-2xl bg-slate-900 hover:bg-slate-800 active:scale-[0.98] text-white text-base font-bold flex items-center justify-center gap-3 shadow-md transition-all mt-2"
+            >
+              <Camera className="w-6 h-6 text-sky-400" />
+              <span>Ler QR Code do Guarda-Sol</span>
+              <ArrowRight className="w-5 h-5 ml-1 text-slate-400" />
+            </button>
+          </div>
+
+          {/* Quick GPS Status Badge */}
+          <div className="flex items-center justify-between px-4 py-2.5 bg-white rounded-2xl border border-slate-200 text-xs text-slate-700">
+            <div className="flex items-center gap-2">
+              <MapPin className="w-4 h-4 text-sky-600 shrink-0" />
+              <span className="font-medium">Localização na Areia:</span>
+            </div>
+            <button
+              type="button"
+              onClick={handleToggleLocation}
+              className={`px-3 py-1 rounded-full text-xs font-bold transition-all ${
+                locationEnabled
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {locationEnabled ? 'GPS Ativo ✓' : 'Ativar GPS'}
+            </button>
+          </div>
+
+          {/* Atalho se já tiver comanda aberta */}
+          {isOwnedByCurrentDevice && (
+            <div className="pt-1 text-center">
+              <button
+                type="button"
+                onClick={() => setCurrentStep('active_comanda')}
+                className="text-xs text-sky-600 hover:underline font-bold inline-flex items-center gap-1 p-2"
+              >
+                <span>Ver Comanda Ativa no Guarda-Sol #{targetUmbrella.umbrellaNumber}</span>
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* TELA 2: VISOR DA CÂMERA / LEITURA DO QR CODE DO GUARDA-SOL                 */}
+      {/* ========================================================================= */}
+      {currentStep === 'scanning' && (
+        <div className="space-y-4 animate-fade-in">
+          {/* Header with back button */}
+          <div className="flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() => setCurrentStep('welcome')}
+              className="text-xs font-semibold text-slate-600 hover:text-slate-900 flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white border border-slate-200 transition-colors shadow-2xs"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Voltar à Apresentação</span>
+            </button>
+
+            <span className="text-xs font-mono font-bold text-slate-500">
+              Passo 2 de 3
+            </span>
+          </div>
+
+          {/* QR Code Scanner Section */}
+          <div className="bg-white rounded-3xl p-5 border border-slate-200 shadow-sm space-y-4">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-xl bg-sky-100 flex items-center justify-center text-[#0284C7]">
+                <QrCode className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">Leitor QR do Guarda-Sol</h2>
+                <p className="text-[11px] text-slate-500">Aponte a câmera para a plaqueta na haste</p>
+              </div>
+            </div>
+
+            {/* Viewfinder simulation */}
+            <div className="relative rounded-2xl bg-slate-950 p-6 flex flex-col items-center justify-center text-center overflow-hidden border border-slate-800 shadow-inner">
+              <div className="w-40 h-40 border-2 border-dashed border-[#0284C7] rounded-2xl flex items-center justify-center relative shadow-lg shadow-sky-500/10">
+                <Camera className="w-9 h-9 text-[#0284C7] animate-pulse" />
+                <div className="absolute inset-0 bg-[#0284C7]/10" />
+                {/* Laser scan line effect */}
+                <div className="absolute left-0 right-0 h-0.5 bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)] animate-bounce" />
+              </div>
+
+              <p className="text-xs font-medium text-slate-300 mt-3">
+                {isScanning ? 'Lendo código do guarda-sol...' : 'Enquadre o QR Code do seu guarda-sol'}
+              </p>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Identificará automaticamente o quiosque e liberará o cadastro
+              </p>
+
+              {/* Simulation Quick Umbrella Buttons */}
+              <div className="w-full pt-4 mt-2 border-t border-slate-800">
+                <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider block mb-2">
+                  Simular Leitura do QR Code de Guarda-Sóis:
+                </span>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {[14, 21, 7, 32].map((num) => (
+                    <button
+                      key={num}
+                      type="button"
+                      onClick={() => handleSimulateScan(num)}
+                      className={`py-2 rounded-xl text-xs font-mono font-bold transition-all active:scale-95 border ${
+                        selectedUmbrellaNum === num
+                          ? 'bg-[#0284C7] text-white border-sky-400 shadow-sm'
+                          : 'bg-slate-900 text-slate-200 border-slate-700 hover:bg-slate-800'
+                      }`}
+                    >
+                      GS #{num}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* TELA 3: CADASTRO DO CLIENTE (APÓS A LEITURA DO QR CODE)                   */}
+      {/* Exigência do Usuário:                                                     */}
+      {/* "Após a leitura do QRCode, mostrar o nome do quiosque que pertence esse   */}
+      {/* guarda sol e entrar na tela de cadastro do cliente."                     */}
+      {/* ========================================================================= */}
+      {currentStep === 'registration' && (
+        <div className="space-y-4 animate-fade-in">
+          {/* Card mostrando com destaque o nome do quiosque a que pertence esse guarda-sol */}
+          <div className="bg-gradient-to-br from-sky-50 via-white to-blue-50/80 rounded-2xl p-4 border-2 border-sky-200 shadow-xs space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] font-bold text-[#0284C7] bg-sky-100/90 px-2.5 py-0.5 rounded-full uppercase tracking-wider flex items-center gap-1">
+                <CheckCircle2 className="w-3 h-3 text-[#0284C7]" />
+                <span>QR Code Lido com Sucesso</span>
+              </span>
+
+              <span className="text-xs font-mono font-bold px-2.5 py-0.5 bg-slate-900 text-white rounded-lg shadow-2xs">
+                Guarda-Sol #{selectedUmbrellaNum}
+              </span>
+            </div>
+
+            <div>
+              <span className="text-[11px] text-slate-500 block">Quiosque do Guarda-Sol:</span>
+              <h2 className="text-lg font-bold text-slate-900 leading-tight">
+                {kiosk.name}
+              </h2>
+            </div>
+
+            <div className="flex items-center justify-between pt-1 border-t border-sky-100 text-xs text-slate-600">
+              <div className="flex items-center gap-1.5">
+                <Compass className="w-3.5 h-3.5 text-[#0284C7]" />
+                <span>{kiosk.beach} · {kiosk.city}/{kiosk.state}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCurrentStep('scanning')}
+                className="text-[11px] text-[#0284C7] hover:underline font-semibold"
+              >
+                Trocar Guarda-Sol
+              </button>
+            </div>
+          </div>
+
+          {/* CASE A: OCCUPIED BY ANOTHER DEVICE (Fraud lock rule) */}
+          {isOccupiedByAnotherDevice && (
+            <div className="bg-white rounded-2xl p-5 border-2 border-red-400 shadow-md space-y-4 text-slate-900 animate-fade-in">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-red-100 text-red-600 flex items-center justify-center shrink-0">
+                  <ShieldAlert className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-red-100 text-red-800 text-[10px] font-bold uppercase tracking-wider mb-1">
+                    <Lock className="w-3 h-3" />
+                    Acesso Bloqueado Antifraude
+                  </div>
+                  <h3 className="text-sm font-bold text-slate-900 leading-tight">
+                    QR Code Já Cadastrado por Outro Celular
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-1 leading-snug">
+                    O <strong>Guarda-Sol #{selectedUmbrellaNum}</strong> do <strong>{kiosk.name}</strong> já possui uma comanda aberta vinculada com exclusividade ao celular de{' '}
+                    <span className="font-semibold text-slate-900">{targetUmbrella.customerName || 'Cliente Titular'}</span> (final ••••{' '}
+                    <span className="font-mono font-bold text-slate-900">{targetUmbrella.securityCode || '••••'}</span>).
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-3 bg-red-50/70 rounded-xl border border-red-200/80 space-y-2 text-xs text-red-950">
+                <div className="font-bold flex items-center gap-1.5 text-red-900">
+                  <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                  <span>Regras de Proteção de Comanda:</span>
+                </div>
+                <ul className="text-[11px] space-y-1 pl-4 list-disc text-red-900/90 leading-tight">
+                  <li>Após o primeiro celular cadastrar, outro aparelho não pode abrir comanda no mesmo guarda-sol.</li>
+                  <li>Apenas o celular cadastrado pode fazer pedidos para este guarda-sol.</li>
+                </ul>
+              </div>
+
+              <div className="space-y-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => handleSimulateScan(7)}
+                  className="w-full py-2.5 px-3 bg-[#0284C7] hover:bg-[#0369A1] text-white rounded-xl text-xs font-semibold flex items-center justify-center gap-2 shadow-sm transition-all"
+                >
+                  <QrCode className="w-4 h-4" />
+                  <span>Escanear Guarda-Sol Livre (#7)</span>
+                </button>
+
+                {onSwitchDevice && (
+                  <button
+                    type="button"
+                    onClick={() => onSwitchDevice('dev_primary_titular')}
+                    className="w-full py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <Smartphone className="w-3.5 h-3.5 text-[#0284C7]" />
+                    <span>Simular Alternar para Celular Titular</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* CASE B: TELA DE CADASTRO DO CLIENTE (LIVRE OU TITULAR) */}
+          {!isOccupiedByAnotherDevice && (
+            <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs space-y-4">
+              <div className="flex items-start gap-2.5 border-b border-slate-100 pb-3">
+                <div className="w-7 h-7 rounded-lg bg-emerald-100 flex items-center justify-center text-emerald-700 shrink-0 mt-0.5">
+                  <ShieldCheck className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Cadastro do Cliente no Guarda-Sol #{selectedUmbrellaNum}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 leading-snug">
+                    Preencha seus dados para abrir a comanda. Este aparelho será o <strong>único autorizado</strong> a pedir neste guarda-sol do {kiosk.name}.
+                  </p>
+                </div>
+              </div>
+
+              <form onSubmit={handleSaveAndSubmit} className="space-y-3">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Nome Completo do Responsável
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={customerName}
+                    onChange={(e) => setCustomerName(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-[#0284C7]"
+                    placeholder="Digite o nome completo"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-[11px] font-medium text-slate-600">
+                      Celular do Responsável (WhatsApp / Notificação) *
+                    </label>
+                    {isPhoneVerified ? (
+                      <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full flex items-center gap-1">
+                        <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                        <span>Verificado</span>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setModalVerificationType('phone');
+                          setIsVerificationModalOpen(true);
+                        }}
+                        className="text-[10px] font-bold text-sky-700 hover:text-sky-800 bg-sky-50 border border-sky-200 hover:border-sky-300 px-2 py-0.5 rounded-full flex items-center gap-1 cursor-pointer transition-all"
+                      >
+                        <ShieldAlert className="w-3 h-3 text-sky-600" />
+                        <span>Verificar (SMS/WhatsApp)</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <input
+                      type="tel"
+                      required
+                      value={customerPhone}
+                      onChange={(e) => handlePhoneChange(e.target.value)}
+                      maxLength={15}
+                      className="w-full pl-8 pr-3 py-2 text-sm font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-[#0284C7]"
+                      placeholder="(00) 00000-0000"
+                    />
+                    <Phone className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-3" />
+                  </div>
+                  {!isPhoneVerified && (
+                    <p className="text-[10px] text-amber-800 font-medium mt-1 flex items-center gap-1">
+                      <span>🔒</span>
+                      <span>Obrigatório confirmar código por SMS ou WhatsApp antes de abrir a comanda.</span>
+                    </p>
+                  )}
+                </div>
+
+                {/* E-mail Opcional do Cliente */}
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-[11px] font-medium text-slate-600">
+                      E-mail do Responsável (Opcional)
+                    </label>
+                    {customerEmail.trim() && (
+                      isEmailVerified ? (
+                        <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full flex items-center gap-1">
+                          <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                          <span>E-mail Verificado</span>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setModalVerificationType('email');
+                            setIsVerificationModalOpen(true);
+                          }}
+                          className="text-[10px] font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 px-2 py-0.5 rounded-full flex items-center gap-1 cursor-pointer"
+                        >
+                          <Mail className="w-3 h-3 text-slate-500" />
+                          <span>Verificar E-mail</span>
+                        </button>
+                      )
+                    )}
+                  </div>
+                  <div className="relative">
+                    <input
+                      type="email"
+                      value={customerEmail}
+                      onChange={(e) => {
+                        setCustomerEmail(e.target.value);
+                        setIsEmailVerified(false);
+                      }}
+                      className="w-full pl-8 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-[#0284C7]"
+                      placeholder="seu.email@exemplo.com (para comprovantes)"
+                    />
+                    <Mail className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
+                  </div>
+                  <p className="text-[10px] text-slate-400 mt-0.5">
+                    Utilizado para envio de extrato da comanda e recuperação de conta.
+                  </p>
+                </div>
+
+                {/* PIN de Entrega Rápido */}
+                <div className="flex items-center justify-between p-3 bg-amber-50 rounded-2xl border border-amber-200">
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="w-4 h-4 text-amber-700 shrink-0" />
+                    <div>
+                      <span className="text-xs font-bold text-amber-950 block">PIN de Segurança na Areia:</span>
+                      <span className="text-[11px] text-amber-800">Informe ao garçom na entrega</span>
+                    </div>
+                  </div>
+                  <span className="font-mono font-black text-base tracking-widest text-amber-950 px-3 py-1 bg-amber-200 rounded-xl border border-amber-300">
+                    {derivedSecurityCode}
+                  </span>
+                </div>
+
+                {/* Card Payment Info */}
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Bandeira
+                    </label>
+                    <select
+                      value={cardBrand}
+                      onChange={(e) => setCardBrand(e.target.value)}
+                      className="w-full px-2.5 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+                    >
+                      <option value="Mastercard Black">Mastercard</option>
+                      <option value="Visa Infinite">Visa</option>
+                      <option value="Elo Nanquim">Elo</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Número do Cartão (Caução)
+                    </label>
+                    <div className="relative">
+                      <input
+                        type="text"
+                        required
+                        value={cardNumber}
+                        onChange={(e) => setCardNumber(e.target.value)}
+                        className="w-full pl-7 pr-2.5 py-2 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+                      />
+                      <CreditCard className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Validade
+                    </label>
+                    <input
+                      type="text"
+                      value={cardExpiry}
+                      onChange={(e) => setCardExpiry(e.target.value)}
+                      className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      CVV
+                    </label>
+                    <input
+                      type="password"
+                      maxLength={4}
+                      value={cardCvv}
+                      onChange={(e) => setCardCvv(e.target.value)}
+                      className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:border-sky-500"
+                    />
+                  </div>
+                </div>
+
+                {/* Micro aviso de segurança PCI */}
+                <div className="flex items-center justify-center gap-1.5 text-[11px] text-slate-500 py-1">
+                  <Lock className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span>Cartão apenas para caução · Pagamento na maquininha física</span>
+                </div>
+
+                <button
+                  type="submit"
+                  className="w-full min-h-[54px] bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold rounded-2xl active:scale-[0.98] transition-all flex items-center justify-center gap-2 shadow-md"
+                >
+                  <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+                  <span>Abrir Comanda no Guarda-Sol</span>
+                  <ArrowRight className="w-4 h-4 ml-1 text-slate-400" />
+                </button>
+              </form>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* TELA 4: COMANDA ATIVA (SE JÁ ABERTA E CONFIRMADA PELO APARELHO TITULAR)    */}
+      {/* ========================================================================= */}
+      {currentStep === 'active_comanda' && isOwnedByCurrentDevice && (
+        <div className="space-y-4 animate-fade-in">
+          {/* Active Comanda Banner */}
+          <div className="bg-white rounded-2xl p-5 border border-emerald-200 shadow-xs space-y-4 text-slate-900">
+            <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                  <CheckCircle2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
+                    <ShieldCheck className="w-3 h-3 text-emerald-600" />
+                    Comanda Ativa Exclusiva
+                  </div>
+                  <h3 className="text-sm font-bold text-slate-900 mt-0.5">
+                    Guarda-Sol #{selectedUmbrellaNum} · {targetUmbrella.customerName}
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    {kiosk.name} · {kiosk.beach}
+                  </p>
+                </div>
+              </div>
+
+              <span className="text-[11px] font-mono tabular-nums font-bold px-2 py-0.5 bg-sky-100 text-[#0284C7] rounded-md">
+                GS #{selectedUmbrellaNum}
+              </span>
+            </div>
+
+            {/* Active Comanda Info Box */}
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-100">
+                <span className="text-[10px] text-slate-500 block">Celular Cadastrado</span>
+                <span className="font-mono font-semibold text-slate-900 text-[11px]">
+                  {targetUmbrella.customerPhone}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-100">
+                <span className="text-[10px] text-slate-500 block">Cartão Vinculado</span>
+                <span className="font-semibold text-slate-900 text-[11px]">
+                  {targetUmbrella.cardBrand} (•••• {targetUmbrella.cardLast4})
+                </span>
+              </div>
+            </div>
+
+            {/* Security Delivery PIN Highlight */}
+            <div className="p-3.5 bg-gradient-to-r from-amber-50 to-orange-50 rounded-xl border border-amber-200/90 shadow-2xs space-y-1.5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-amber-950 font-bold text-xs uppercase tracking-wide">
+                  <KeyRound className="w-4 h-4 text-amber-600" />
+                  <span>Código de Segurança na Entrega</span>
+                </div>
+                <span className="px-2.5 py-1 rounded-lg bg-amber-200 text-amber-950 font-mono font-bold text-sm tracking-widest border border-amber-300 shadow-2xs">
+                  {targetUmbrella.securityCode || '4321'}
+                </span>
+              </div>
+              <p className="text-[10px] text-amber-900 leading-snug">
+                Estes são os <strong>4 últimos dígitos do seu celular</strong>. O atendente do quiosque solicitará este código ao levar os pedidos até o Guarda-Sol #{selectedUmbrellaNum}.
+              </p>
+            </div>
+
+            {/* Actions */}
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                onClick={onNavigateToMenu}
+                className="w-full py-2.5 bg-[#0284C7] hover:bg-[#0369A1] text-white rounded-xl text-xs font-semibold flex items-center justify-center gap-2 shadow-sm transition-all"
+              >
+                <span>Acessar Cardápio Digital & Fazer Pedidos</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setCurrentStep('welcome')}
+                className="w-full py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition-colors text-center"
+              >
+                Ver Apresentação do Quiosque
+              </button>
+
+              {onReleaseUmbrella && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onReleaseUmbrella(selectedUmbrellaNum);
+                    setCurrentStep('welcome');
+                  }}
+                  className="w-full py-2 bg-slate-100 hover:bg-red-50 hover:text-red-700 text-slate-600 rounded-xl text-xs font-medium transition-colors"
+                >
+                  Encerrar Comanda & Liberar Guarda-Sol
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: RESUMO DOS TERMOS DE USO E POLÍTICA DE PRIVACIDADE                  */}
+      {/* ========================================================================= */}
+      {isTermsModalOpen && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-3 sm:p-4 animate-fade-in">
+          <div className="bg-white rounded-3xl w-full max-w-md p-5 shadow-2xl border border-slate-200 space-y-4 max-h-[85vh] overflow-y-auto">
+            <div className="flex items-start justify-between border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-sky-100 text-[#0284C7] flex items-center justify-center shrink-0">
+                  <FileText className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Termos de Uso e Privacidade</h3>
+                  <p className="text-[11px] text-slate-500">PraiaPay Autoatendimento de Praia</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsTermsModalOpen(false)}
+                className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center shrink-0 transition-colors"
+                aria-label="Fechar"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="text-xs text-slate-600 space-y-3 leading-relaxed">
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
+                <h4 className="font-bold text-slate-900 mb-1">1. Comanda Única e Aparelho Exclusivo</h4>
+                <p className="text-[11px]">
+                  Cada guarda-sol aceita apenas um único celular cadastrado por vez. Não é permitida a abertura de comandas duplicadas no mesmo ponto da praia.
+                </p>
+              </div>
+
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
+                <h4 className="font-bold text-slate-900 mb-1">2. Código de Segurança na Entrega (PIN)</h4>
+                <p className="text-[11px]">
+                  Para sua segurança, todos os pedidos entregues na areia exigem a confirmação verbal dos 4 dígitos finais do celular cadastrado com o garçom.
+                </p>
+              </div>
+
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
+                <h4 className="font-bold text-slate-900 mb-1">3. Geolocalização GPS</h4>
+                <p className="text-[11px]">
+                  A localização precisa é usada exclusivamente para que os atendentes identifiquem onde está posicionado o seu guarda-sol na areia.
+                </p>
+              </div>
+
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
+                <h4 className="font-bold text-slate-900 mb-1">4. Caução de Segurança & Maquininha do Quiosque</h4>
+                <p className="text-[11px]">
+                  O cartão cadastrado na abertura é apenas caução de segurança antifraude. A maquininha de cartão utilizada para o pagamento é do próprio quiosque, levada pelo atendente na areia. Nenhuma cobrança é feita no cartão do cadastro, exceto em caso de falta de pagamento presencial ou se restar saldo em aberto ao sair.
+                </p>
+              </div>
+
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
+                <h4 className="font-bold text-slate-900 mb-1">5. Fechamento de Conta e Divisão</h4>
+                <p className="text-[11px]">
+                  Ao solicitar o encerramento da comanda, você pode optar por dividir entre amigos e aceitar a taxa de serviço opcional (10%). O atendente irá até o seu guarda-sol para efetuar a cobrança na maquininha física do quiosque.
+                </p>
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => {
+                  setTermsAccepted(true);
+                  setTermsError(false);
+                  setIsTermsModalOpen(false);
+                }}
+                className="w-full py-2.5 rounded-xl bg-[#0284C7] hover:bg-[#0369A1] text-white text-xs font-bold transition-colors"
+              >
+                Li e Aceito os Termos de Uso
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Verificação de Telefone e E-mail */}
+      <ContactVerificationModal
+        isOpen={isVerificationModalOpen}
+        onClose={() => setIsVerificationModalOpen(false)}
+        targetType="cliente"
+        targetId={selectedUmbrellaNum.toString()}
+        initialPhone={customerPhone}
+        initialEmail={customerEmail}
+        verificationType={modalVerificationType}
+        onVerificationSuccess={(contactType, verifiedValue, proofToken) => {
+          if (contactType === 'phone') {
+            setIsPhoneVerified(true);
+            setCustomerPhone(verifiedValue);
+            setPhoneProofToken(proofToken);
+            setToastMessage('Telefone verificado com sucesso! Você já pode abrir a comanda.');
+          } else {
+            setIsEmailVerified(true);
+            setCustomerEmail(verifiedValue);
+            setEmailProofToken(proofToken);
+            setToastMessage('E-mail verificado com sucesso!');
+          }
+        }}
+      />
+    </div>
+  );
+};

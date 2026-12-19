@@ -2449,7 +2449,7 @@ export class SqliteOperationsStorage implements IOperationsStorage {
             `SELECT umbrella_number, bill_closing, phone_hash, customer_phone
              FROM umbrellas
              WHERE kiosk_id = ? AND status != 'Livre'
-               AND (LOWER(COALESCE(phone_hash, '')) = ? OR phone_hash IS NULL)`
+               AND (LOWER(COALESCE(phone_hash, '')) = ? OR TRIM(COALESCE(phone_hash, '')) = '')`
           )
           .all(kioskId, phoneHash) as Array<{
           umbrella_number: number;
@@ -2545,7 +2545,7 @@ export class SqliteOperationsStorage implements IOperationsStorage {
         customerEmail: customerEmail || undefined,
         customerEmailVerified: Boolean(customerEmailProof),
         customerEmailVerificationProof: customerEmailProof || undefined,
-        activeSaleId: `venda_${Date.now()}_gs${umbrellaNumber}`,
+        activeSaleId: `venda_${Date.now()}_gs${umbrellaNumber}_${crypto.randomBytes(3).toString('hex')}`,
       };
 
       // 3. Salva a nova comanda no banco preservando umbrella_id permanente
@@ -3712,7 +3712,7 @@ export class SqliteOperationsStorage implements IOperationsStorage {
         `SELECT umbrella_number, active_sale_id, status, bill_closing, phone_hash, customer_phone
          FROM umbrellas
          WHERE kiosk_id = ? AND status != 'Livre'
-           AND (LOWER(COALESCE(phone_hash, '')) = ? OR phone_hash IS NULL)
+           AND (LOWER(COALESCE(phone_hash, '')) = ? OR TRIM(COALESCE(phone_hash, '')) = '')
          ORDER BY updated_at DESC`
       )
       .all(kioskId, normalizedHash) as Array<{

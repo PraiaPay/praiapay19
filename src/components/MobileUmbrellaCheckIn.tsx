@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   QrCode,
   ShieldCheck,
@@ -167,29 +167,51 @@ export const MobileUmbrellaCheckIn: React.FC<MobileUmbrellaCheckInProps> = ({
   const [isPhoneVerified, setIsPhoneVerified] = useState<boolean>(false);
   const [isEmailVerified, setIsEmailVerified] = useState<boolean>(false);
 
+  const freshlyVerifiedProofSigRef = useRef<string | null>(null);
+  const [checkInError, setCheckInError] = useState<string | null>(null);
+
   // Validação assíncrona contra o servidor backend (anti-tampering de localStorage e fail-secure se offline)
   useEffect(() => {
+    let cancelled = false;
     const umbrellaId = (selectedUmbrellaNum || activeUmbrella.umbrellaNumber || 1).toString();
     if (phoneProofToken) {
+      if (
+        phoneProofToken.serverSignature &&
+        phoneProofToken.serverSignature === freshlyVerifiedProofSigRef.current &&
+        phoneProofToken.targetId === umbrellaId
+      ) {
+        setIsPhoneVerified(true);
+        setShowPhoneVerificationError(false);
+        return () => {
+          cancelled = true;
+        };
+      }
       verificationApiClient
         .validateServerToken(phoneProofToken, 'cliente', umbrellaId)
         .then((res) => {
+          if (cancelled) return;
           if (!res.isValid) {
             setIsPhoneVerified(false);
             setPhoneProofToken(undefined);
+            freshlyVerifiedProofSigRef.current = null;
           } else {
             setIsPhoneVerified(true);
             setShowPhoneVerificationError(false);
           }
         })
         .catch(() => {
+          if (cancelled) return;
           // Servidor offline ou indisponível: falha segura (NUNCA considerar verificado por padrão)
           setIsPhoneVerified(false);
           setPhoneProofToken(undefined);
+          freshlyVerifiedProofSigRef.current = null;
         });
     } else {
       setIsPhoneVerified(false);
     }
+    return () => {
+      cancelled = true;
+    };
   }, [phoneProofToken, selectedUmbrellaNum, activeUmbrella.umbrellaNumber]);
 
   useEffect(() => {
@@ -372,9 +394,11 @@ export const MobileUmbrellaCheckIn: React.FC<MobileUmbrellaCheckInProps> = ({
     }
     // Ao alterar o número, invalida a verificação prévia e descarta a prova anterior por segurança
     if (formatted !== customerPhone) {
+      freshlyVerifiedProofSigRef.current = null;
       setIsPhoneVerified(false);
       setPhoneProofToken(undefined);
       setShowPhoneVerificationError(false);
+      setCheckInError(null);
     }
     setCustomerPhone(formatted);
   };
@@ -601,6 +625,7 @@ export const MobileUmbrellaCheckIn: React.FC<MobileUmbrellaCheckInProps> = ({
       return;
     }
 
+    setCheckInError(null);
     setIsSubmittingCheckIn(true);
 
     try {
@@ -630,7 +655,9 @@ export const MobileUmbrellaCheckIn: React.FC<MobileUmbrellaCheckInProps> = ({
           setUmbrellaAvailability((prev) => ({ ...prev, [selectedUmbrellaNum]: 'Ocupado' }));
           setIsRecoveryMode(false);
         }
-        setToastMessage(res.errorMessage || 'Erro ao abrir comanda no servidor. Tente novamente.');
+        const errorMsg = res.errorMessage || 'Erro ao abrir comanda no servidor. Tente novamente.';
+        setCheckInError(errorMsg);
+        setToastMessage(errorMsg);
         setIsSubmittingCheckIn(false);
         return;
       }
@@ -685,7 +712,9 @@ export const MobileUmbrellaCheckIn: React.FC<MobileUmbrellaCheckInProps> = ({
       setCurrentStep('active_comanda');
       onNavigateToMenu();
     } catch (err: any) {
-      setToastMessage(err?.message || 'Falha de comunicação ao abrir comanda. Verifique a conexão.');
+      const errorMsg = err?.message || 'Falha de comunicação ao abrir comanda. Verifique a conexão.';
+      setCheckInError(errorMsg);
+      setToastMessage(errorMsg);
     } finally {
       setIsSubmittingCheckIn(false);
     }
@@ -1202,7 +1231,10 @@ export const MobileUmbrellaCheckIn: React.FC<MobileUmbrellaCheckInProps> = ({
                     type="text"
                     required={!isRecoveryMode}
                     value={customerName}
-                    onChange={(e) => setCustomerName(e.target.value)}
+                    onChange={(e) => {
+                      setCustomerName(e.target.value);
+                      if (checkInError) setCheckInError(null);
+                    }}
                     className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border-2 border-slate-300 rounded-xl text-slate-950 placeholder:text-slate-500 focus:outline-none focus:border-[#0284C7]"
                     placeholder={isRecoveryMode ? 'Seu nome (opcional)' : 'Digite o nome completo'}
                   />
@@ -1329,6 +1361,17 @@ export const MobileUmbrellaCheckIn: React.FC<MobileUmbrellaCheckInProps> = ({
                     </p>
                   </div>
                 </div>
+
+                {checkInError && (
+                  <div
+                    role="alert"
+                    data-testid="checkin-submit-error"
+                    className="flex items-start gap-2.5 p-3 rounded-xl bg-rose-50 border-2 border-rose-400 text-rose-950 text-xs font-semibold leading-snug"
+                  >
+                    <AlertCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+                    <span className="break-words">{checkInError}</span>
+                  </div>
+                )}
 
                 <button
                   type="submit"
@@ -1755,6 +1798,8 @@ export const MobileUmbrellaCheckIn: React.FC<MobileUmbrellaCheckInProps> = ({
             if (isOccupiedByAnotherDevice) {
               setIsRecoveryMode(true);
             }
+            freshlyVerifiedProofSigRef.current = proofToken?.serverSignature || null;
+            setCheckInError(null);
             setIsPhoneVerified(true);
             setShowPhoneVerificationError(false);
             setCustomerPhone(verifiedValue);

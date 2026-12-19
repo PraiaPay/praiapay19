@@ -2712,6 +2712,7 @@ operationsRouter.post('/comandas/checkin', async (req: Request, res: Response) =
       comandaToken,
     });
   } catch (err: unknown) {
+    console.error('[API Check-in Error]', sanitizeErrorMessage(err));
     return res.status(500).json({ success: false, errorMessage: 'Erro ao abrir comanda.' });
   }
 });

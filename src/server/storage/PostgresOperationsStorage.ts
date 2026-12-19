@@ -1924,7 +1924,7 @@ export class PostgresOperationsStorage implements IOperationsStorage {
       `SELECT umbrella_number, active_sale_id, status, bill_closing, phone_hash, customer_phone
        FROM umbrellas
        WHERE kiosk_id = $1 AND status != 'Livre'
-         AND (LOWER(COALESCE(phone_hash, '')) = $2 OR phone_hash IS NULL)
+         AND (LOWER(COALESCE(phone_hash, '')) = $2 OR BTRIM(COALESCE(phone_hash, '')) = '')
        ORDER BY updated_at DESC`,
       [kioskId, normalizedHash]
     );
@@ -2675,7 +2675,7 @@ export class PostgresOperationsStorage implements IOperationsStorage {
           `SELECT umbrella_number, bill_closing, phone_hash, customer_phone
            FROM umbrellas
            WHERE kiosk_id = $1 AND status != 'Livre'
-             AND (LOWER(COALESCE(phone_hash, '')) = $2 OR phone_hash IS NULL)
+             AND (LOWER(COALESCE(phone_hash, '')) = $2 OR BTRIM(COALESCE(phone_hash, '')) = '')
            FOR UPDATE`,
           [kioskId, phoneHash]
         );
@@ -2758,7 +2758,7 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         customerEmail: customerEmail || undefined,
         customerEmailVerified: Boolean(customerEmailProof),
         customerEmailVerificationProof: customerEmailProof || undefined,
-        activeSaleId: `venda_${Date.now()}_gs${umbrellaNumber}`,
+        activeSaleId: `venda_${Date.now()}_gs${umbrellaNumber}_${crypto.randomBytes(3).toString('hex')}`,
       };
 
       await client.query(

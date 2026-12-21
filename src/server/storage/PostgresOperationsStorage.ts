@@ -130,6 +130,15 @@ import type {
   AcceptAttendantCallResult,
   CloseAttendantCallParams,
   CloseAttendantCallResult,
+  CustomerRestrictionStatus,
+  CustomerRestrictionIdentifierType,
+  CustomerRestrictionRecord,
+  CustomerSearchResultItem,
+  CheckCustomerRestrictionParams,
+  CheckCustomerRestrictionResult,
+  ListCustomerRestrictionsFilters,
+  ApplyCustomerRestrictionParams,
+  ApplyCustomerRestrictionResult,
 } from './IOperationsStorage.js';
 import { hydrateKioskAttendants } from './kioskAttendantHydration.js';
 import type { ClosedComandaReceipt, ClosedReceiptItem, PosPaymentEntry } from '../../data/kiosksData.js';
@@ -159,6 +168,17 @@ import { runPendingMigrations, checkSchemaReady } from '../../db/migrator.js';
 import { maskEmail, maskPhone, sanitizeAuditValue } from '../utils/sensitiveRedaction.js';
 import { validateDocument, formatCPF, formatCNPJ } from '../../utils/documentValidator.js';
 import { formatCEP, formatFullAddress } from '../../utils/cepService.js';
+import {
+  getPhoneHashCandidates,
+  hashIdentifier,
+  isValidCpfDigits,
+  isValidPhoneDigits,
+  isValidSha256Hex,
+  maskCpfLGPD,
+  maskPhoneLGPD,
+  normalizeCpfDigits,
+  normalizePhoneDigits,
+} from '../../utils/customerIdentifier.js';
 
 function isPoolInstance(val: any): val is pg.Pool {
   return Boolean(val && typeof val === 'object' && typeof val.connect === 'function' && typeof val.query === 'function');
@@ -2587,6 +2607,7 @@ export class PostgresOperationsStorage implements IOperationsStorage {
       isContinuationAuthorized,
       requireRegisteredContext,
       allowSamePhoneResumption,
+      customerCpfHash,
     } = params;
 
     return this.runInTransaction(async (client) => {
@@ -2764,7 +2785,7 @@ export class PostgresOperationsStorage implements IOperationsStorage {
       await client.query(
         `INSERT INTO umbrellas (
           kiosk_id, umbrella_number, umbrella_id, qr_code_hash, qr_version, qr_active,
-          status, customer_name, customer_phone, phone_hash, security_code, registered_device_id, registered_device_label,
+          status, customer_name, customer_phone, phone_hash, customer_cpf_hash, security_code, registered_device_id, registered_device_label,
           card_brand, card_last4, card_token, card_token_verified, location_enabled,
           coordinates, people_count, limit_mode, spending_limit, check_in_time,
           customer_phone_verified, customer_phone_proof, customer_email,
@@ -2772,12 +2793,12 @@ export class PostgresOperationsStorage implements IOperationsStorage {
           updated_at
         ) VALUES (
           $1, $2, $3, $4, $5, $6,
-          $7, $8, $9, $10, $11, $12, $13,
-          $14, $15, $16, $17, $18,
-          $19, $20, $21, $22, $23,
-          $24, $25, $26,
-          $27, $28, $29, $30,
-          $31
+          $7, $8, $9, $10, $11, $12, $13, $14,
+          $15, $16, $17, $18, $19,
+          $20, $21, $22, $23, $24,
+          $25, $26, $27,
+          $28, $29, $30, $31,
+          $32
         )
         ON CONFLICT(kiosk_id, umbrella_number) DO UPDATE SET
           umbrella_id = COALESCE(umbrellas.umbrella_id, EXCLUDED.umbrella_id),
@@ -2786,6 +2807,7 @@ export class PostgresOperationsStorage implements IOperationsStorage {
           customer_name = EXCLUDED.customer_name,
           customer_phone = EXCLUDED.customer_phone,
           phone_hash = EXCLUDED.phone_hash,
+          customer_cpf_hash = EXCLUDED.customer_cpf_hash,
           security_code = EXCLUDED.security_code,
           registered_device_id = EXCLUDED.registered_device_id,
           registered_device_label = EXCLUDED.registered_device_label,
@@ -2819,6 +2841,7 @@ export class PostgresOperationsStorage implements IOperationsStorage {
           newSession.customerName,
           newSession.customerPhone,
           phoneHash,
+          customerCpfHash ? String(customerCpfHash).trim().toLowerCase() : null,
           newSession.securityCode,
           newSession.registeredDeviceId || null,
           newSession.registeredDeviceLabel || null,
@@ -4304,6 +4327,7 @@ export class PostgresOperationsStorage implements IOperationsStorage {
              customer_name = NULL,
              customer_phone = NULL,
              phone_hash = NULL,
+             customer_cpf_hash = NULL,
              security_code = NULL,
              registered_device_id = NULL,
              registered_device_label = NULL,
@@ -4667,6 +4691,7 @@ export class PostgresOperationsStorage implements IOperationsStorage {
              customer_name = NULL,
              customer_phone = NULL,
              phone_hash = NULL,
+             customer_cpf_hash = NULL,
              security_code = NULL,
              registered_device_id = NULL,
              registered_device_label = NULL,
@@ -4866,6 +4891,7 @@ export class PostgresOperationsStorage implements IOperationsStorage {
              customer_name = NULL,
              customer_phone = NULL,
              phone_hash = NULL,
+             customer_cpf_hash = NULL,
              security_code = NULL,
              registered_device_id = NULL,
              registered_device_label = NULL,
@@ -11964,6 +11990,589 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         success: true,
         statusCode: 200,
         call: this.mapRowToAttendantCall(updRes.rows[0]),
+      };
+    });
+  }
+
+  // ============================================================================
+  // BLOQUEIO E SUSPENSÃO GLOBAL DE CLIENTES (EXCLUSIVO SUPERADMIN)
+  // ============================================================================
+
+  private mapRowToCustomerRestriction(row: any): CustomerRestrictionRecord {
+    return {
+      id: String(row.id),
+      identifierType: row.identifier_type as CustomerRestrictionIdentifierType,
+      identifierHash: String(row.identifier_hash),
+      identifierMasked: String(row.identifier_masked),
+      customerName: row.customer_name || null,
+      phoneHash: row.phone_hash || null,
+      phoneMasked: row.phone_masked || null,
+      cpfHash: row.cpf_hash || null,
+      cpfMasked: row.cpf_masked || null,
+      status: row.status as CustomerRestrictionStatus,
+      reason: String(row.reason || ''),
+      updatedByAdminId: String(row.updated_by_admin_id),
+      updatedByAdminName: String(row.updated_by_admin_name),
+      updatedByAdminEmail: String(row.updated_by_admin_email),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  public async checkCustomerRestriction(
+    params: CheckCustomerRestrictionParams
+  ): Promise<CheckCustomerRestrictionResult> {
+    const phoneHashSet = new Set<string>();
+    const cpfHashSet = new Set<string>();
+
+    if (params.phone) {
+      for (const h of getPhoneHashCandidates(params.phone)) phoneHashSet.add(h);
+    }
+    if (params.phoneHash && isValidSha256Hex(params.phoneHash)) {
+      phoneHashSet.add(params.phoneHash.trim().toLowerCase());
+    }
+    if (Array.isArray(params.phoneHashes)) {
+      for (const h of params.phoneHashes) {
+        if (isValidSha256Hex(h)) phoneHashSet.add(h.trim().toLowerCase());
+      }
+    }
+
+    if (params.cpf) {
+      const digits = normalizeCpfDigits(params.cpf);
+      if (digits.length === 11) cpfHashSet.add(hashIdentifier(digits));
+    }
+    if (params.cpfHash && isValidSha256Hex(params.cpfHash)) {
+      cpfHashSet.add(params.cpfHash.trim().toLowerCase());
+    }
+    if (Array.isArray(params.cpfHashes)) {
+      for (const h of params.cpfHashes) {
+        if (isValidSha256Hex(h)) cpfHashSet.add(h.trim().toLowerCase());
+      }
+    }
+
+    // Se há sessão de comanda ativa conhecida, inclui phone_hash/customer_cpf_hash da comanda
+    if (params.kioskId && params.umbrellaNumber && Number.isInteger(Number(params.umbrellaNumber))) {
+      const umbRes = await this.pool.query(
+        `SELECT phone_hash, customer_phone, customer_cpf_hash
+         FROM umbrellas
+         WHERE kiosk_id = $1 AND umbrella_number = $2 AND status != 'Livre'
+         LIMIT 1`,
+        [params.kioskId, Number(params.umbrellaNumber)]
+      );
+      const umb = umbRes.rows[0];
+      if (umb) {
+        if (umb.phone_hash && isValidSha256Hex(umb.phone_hash)) {
+          phoneHashSet.add(String(umb.phone_hash).trim().toLowerCase());
+        }
+        if (umb.customer_phone && !String(umb.customer_phone).includes('*')) {
+          for (const h of getPhoneHashCandidates(String(umb.customer_phone))) phoneHashSet.add(h);
+        }
+        if (umb.customer_cpf_hash && isValidSha256Hex(umb.customer_cpf_hash)) {
+          cpfHashSet.add(String(umb.customer_cpf_hash).trim().toLowerCase());
+        }
+      }
+    }
+
+    const phoneHashes = Array.from(phoneHashSet);
+    const cpfHashes = Array.from(cpfHashSet);
+    if (phoneHashes.length === 0 && cpfHashes.length === 0) {
+      return { restricted: false };
+    }
+
+    // Verifica tanto identifier_hash direto quanto links cruzados phone_hash/cpf_hash
+    const res = await this.pool.query(
+      `SELECT status, identifier_type, updated_at
+       FROM customer_restrictions
+       WHERE status IN ('bloqueado', 'suspenso')
+         AND (
+           ($1::int > 0 AND (
+             (identifier_type = 'phone' AND identifier_hash = ANY($2::text[]))
+             OR phone_hash = ANY($2::text[])
+           ))
+           OR
+           ($3::int > 0 AND (
+             (identifier_type = 'cpf' AND identifier_hash = ANY($4::text[]))
+             OR cpf_hash = ANY($4::text[])
+           ))
+         )
+       ORDER BY CASE WHEN status = 'bloqueado' THEN 0 ELSE 1 END, updated_at DESC
+       LIMIT 1`,
+      [phoneHashes.length, phoneHashes, cpfHashes.length, cpfHashes]
+    );
+
+    const row = res.rows[0];
+    if (!row) return { restricted: false };
+
+    return {
+      restricted: true,
+      status: row.status as 'bloqueado' | 'suspenso',
+      identifierType: row.identifier_type as CustomerRestrictionIdentifierType,
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  public async searchCustomersForAdmin(query: string): Promise<CustomerSearchResultItem[]> {
+    const raw = String(query || '').trim();
+    const digits = raw.replace(/\D/g, '');
+    if (!digits || digits.length < 10) {
+      return [];
+    }
+
+    const phoneHashes = digits.length >= 10 && digits.length <= 13 ? getPhoneHashCandidates(digits) : [];
+    const cpfHash = digits.length === 11 ? hashIdentifier(normalizeCpfDigits(digits)) : null;
+
+    const resultsMap = new Map<string, CustomerSearchResultItem>();
+
+    const ensureEntry = (key: string, partial: Partial<CustomerSearchResultItem>): CustomerSearchResultItem => {
+      const existing = resultsMap.get(key);
+      if (existing) {
+        if (!existing.customerName && partial.customerName) existing.customerName = partial.customerName;
+        if (!existing.phoneHash && partial.phoneHash) existing.phoneHash = partial.phoneHash;
+        if (!existing.phoneMasked && partial.phoneMasked) existing.phoneMasked = partial.phoneMasked;
+        if (!existing.cpfHash && partial.cpfHash) existing.cpfHash = partial.cpfHash;
+        if (!existing.cpfMasked && partial.cpfMasked) existing.cpfMasked = partial.cpfMasked;
+        if (partial.restrictionStatus && partial.restrictionStatus !== 'ativo') {
+          if (
+            existing.restrictionStatus === 'ativo' ||
+            (existing.restrictionStatus === 'suspenso' && partial.restrictionStatus === 'bloqueado')
+          ) {
+            existing.restrictionStatus = partial.restrictionStatus;
+            existing.restrictionReason = partial.restrictionReason ?? existing.restrictionReason;
+            existing.restrictionUpdatedAt = partial.restrictionUpdatedAt ?? existing.restrictionUpdatedAt;
+            existing.restrictionUpdatedByName = partial.restrictionUpdatedByName ?? existing.restrictionUpdatedByName;
+          }
+        }
+        if (partial.lastActivityAt && (!existing.lastActivityAt || partial.lastActivityAt > existing.lastActivityAt)) {
+          existing.lastActivityAt = partial.lastActivityAt;
+          existing.lastKioskId = partial.lastKioskId ?? existing.lastKioskId;
+          existing.lastKioskName = partial.lastKioskName ?? existing.lastKioskName;
+        }
+        if (partial.source && existing.source !== partial.source) {
+          existing.source = 'misto';
+        }
+        return existing;
+      }
+
+      const created: CustomerSearchResultItem = {
+        key,
+        customerName: partial.customerName || null,
+        phoneHash: partial.phoneHash || null,
+        phoneMasked: partial.phoneMasked || null,
+        cpfHash: partial.cpfHash || null,
+        cpfMasked: partial.cpfMasked || null,
+        restrictionStatus: partial.restrictionStatus || 'ativo',
+        restrictionReason: partial.restrictionReason || null,
+        restrictionUpdatedAt: partial.restrictionUpdatedAt || null,
+        restrictionUpdatedByName: partial.restrictionUpdatedByName || null,
+        activeComandasCount: partial.activeComandasCount || 0,
+        closedReceiptsCount: partial.closedReceiptsCount || 0,
+        lastKioskId: partial.lastKioskId || null,
+        lastKioskName: partial.lastKioskName || null,
+        lastActivityAt: partial.lastActivityAt || null,
+        source: partial.source || 'historico',
+      };
+      resultsMap.set(key, created);
+      return created;
+    };
+
+    // 1. Busca em customer_restrictions
+    const restRes = await this.pool.query(
+      `SELECT *
+       FROM customer_restrictions
+       WHERE (
+         ($1::int > 0 AND ((identifier_type = 'phone' AND identifier_hash = ANY($2::text[])) OR phone_hash = ANY($2::text[])))
+         OR ($3::text IS NOT NULL AND ((identifier_type = 'cpf' AND identifier_hash = $3) OR cpf_hash = $3))
+       )
+       ORDER BY updated_at DESC`,
+      [phoneHashes.length, phoneHashes, cpfHash]
+    );
+    for (const row of restRes.rows) {
+      const key =
+        row.phone_hash
+          ? `phone:${row.phone_hash}`
+          : row.cpf_hash
+          ? `cpf:${row.cpf_hash}`
+          : `${row.identifier_type}:${row.identifier_hash}`;
+      ensureEntry(key, {
+        customerName: row.customer_name || null,
+        phoneHash: row.phone_hash || (row.identifier_type === 'phone' ? row.identifier_hash : null),
+        phoneMasked: row.phone_masked || (row.identifier_type === 'phone' ? row.identifier_masked : null),
+        cpfHash: row.cpf_hash || (row.identifier_type === 'cpf' ? row.identifier_hash : null),
+        cpfMasked: row.cpf_masked || (row.identifier_type === 'cpf' ? row.identifier_masked : null),
+        restrictionStatus: row.status as CustomerRestrictionStatus,
+        restrictionReason: row.reason || null,
+        restrictionUpdatedAt: Number(row.updated_at),
+        restrictionUpdatedByName: row.updated_by_admin_name || null,
+        lastActivityAt: Number(row.updated_at),
+        source: 'restricao',
+      });
+    }
+
+    // 2. Busca em comandas ativas (umbrellas)
+    const umbRes = await this.pool.query(
+      `SELECT u.kiosk_id, k.name AS kiosk_name, u.customer_name, u.customer_phone, u.phone_hash, u.customer_cpf_hash, u.updated_at
+       FROM umbrellas u
+       LEFT JOIN kiosks k ON k.id = u.kiosk_id
+       WHERE u.status != 'Livre'
+         AND (
+           ($1::int > 0 AND u.phone_hash = ANY($2::text[]))
+           OR ($3::text IS NOT NULL AND u.customer_cpf_hash = $3)
+           OR ($4::text != '' AND regexp_replace(COALESCE(u.customer_phone, ''), '[^0-9]', '', 'g') LIKE '%' || $4)
+         )
+       ORDER BY u.updated_at DESC
+       LIMIT 50`,
+      [phoneHashes.length, phoneHashes, cpfHash, normalizePhoneDigits(digits)]
+    );
+    for (const row of umbRes.rows) {
+      const pHash =
+        row.phone_hash ||
+        (row.customer_phone && !String(row.customer_phone).includes('*')
+          ? hashIdentifier(normalizePhoneDigits(String(row.customer_phone)))
+          : null);
+      const key = pHash ? `phone:${pHash}` : row.customer_cpf_hash ? `cpf:${row.customer_cpf_hash}` : `umb:${row.kiosk_id}:${row.updated_at}`;
+      const entry = ensureEntry(key, {
+        customerName: row.customer_name || null,
+        phoneHash: pHash,
+        phoneMasked: row.customer_phone ? maskPhoneLGPD(String(row.customer_phone)) : null,
+        cpfHash: row.customer_cpf_hash || null,
+        lastKioskId: row.kiosk_id || null,
+        lastKioskName: row.kiosk_name || row.kiosk_id || null,
+        lastActivityAt: Number(row.updated_at),
+        source: 'comanda_ativa',
+      });
+      entry.activeComandasCount += 1;
+    }
+
+    // 3. Busca em histórico de recibos encerrados (closed_comanda_receipts)
+    const recRes = await this.pool.query(
+      `SELECT r.kiosk_id, k.name AS kiosk_name, r.customer_name, r.customer_phone, r.phone_hash, r.created_at
+       FROM closed_comanda_receipts r
+       LEFT JOIN kiosks k ON k.id = r.kiosk_id
+       WHERE (
+         ($1::int > 0 AND r.phone_hash = ANY($2::text[]))
+         OR ($3::text != '' AND regexp_replace(COALESCE(r.customer_phone, ''), '[^0-9]', '', 'g') LIKE '%' || $3)
+       )
+       ORDER BY r.created_at DESC
+       LIMIT 50`,
+      [phoneHashes.length, phoneHashes, normalizePhoneDigits(digits)]
+    );
+    for (const row of recRes.rows) {
+      const pHash =
+        row.phone_hash ||
+        (row.customer_phone && !String(row.customer_phone).includes('*')
+          ? hashIdentifier(normalizePhoneDigits(String(row.customer_phone)))
+          : null);
+      if (!pHash) continue;
+      const entry = ensureEntry(`phone:${pHash}`, {
+        customerName: row.customer_name || null,
+        phoneHash: pHash,
+        phoneMasked: row.customer_phone ? maskPhoneLGPD(String(row.customer_phone)) : null,
+        lastKioskId: row.kiosk_id || null,
+        lastKioskName: row.kiosk_name || row.kiosk_id || null,
+        lastActivityAt: Number(row.created_at),
+        source: 'historico',
+      });
+      entry.closedReceiptsCount += 1;
+    }
+
+    // 4. Busca em encerramentos sem consumo (zero_consumption_closings)
+    const zeroRes = await this.pool.query(
+      `SELECT z.kiosk_id, k.name AS kiosk_name, z.customer_name, z.customer_phone, z.phone_hash, z.created_at
+       FROM zero_consumption_closings z
+       LEFT JOIN kiosks k ON k.id = z.kiosk_id
+       WHERE (
+         ($1::int > 0 AND z.phone_hash = ANY($2::text[]))
+         OR ($3::text != '' AND regexp_replace(COALESCE(z.customer_phone, ''), '[^0-9]', '', 'g') LIKE '%' || $3)
+       )
+       ORDER BY z.created_at DESC
+       LIMIT 50`,
+      [phoneHashes.length, phoneHashes, normalizePhoneDigits(digits)]
+    );
+    for (const row of zeroRes.rows) {
+      const pHash =
+        row.phone_hash ||
+        (row.customer_phone && !String(row.customer_phone).includes('*')
+          ? hashIdentifier(normalizePhoneDigits(String(row.customer_phone)))
+          : null);
+      if (!pHash) continue;
+      const entry = ensureEntry(`phone:${pHash}`, {
+        customerName: row.customer_name || null,
+        phoneHash: pHash,
+        phoneMasked: row.customer_phone ? maskPhoneLGPD(String(row.customer_phone)) : null,
+        lastKioskId: row.kiosk_id || null,
+        lastKioskName: row.kiosk_name || row.kiosk_id || null,
+        lastActivityAt: Number(row.created_at),
+        source: 'historico',
+      });
+      entry.closedReceiptsCount += 1;
+    }
+
+    // Enriquecer status de restrição cruzada para qualquer telefone/CPF encontrado
+    const allPhoneHashes = new Set<string>();
+    const allCpfHashes = new Set<string>();
+    for (const item of resultsMap.values()) {
+      if (item.phoneHash) allPhoneHashes.add(item.phoneHash);
+      if (item.cpfHash) allCpfHashes.add(item.cpfHash);
+    }
+    if (allPhoneHashes.size > 0 || allCpfHashes.size > 0) {
+      const pArr = Array.from(allPhoneHashes);
+      const cArr = Array.from(allCpfHashes);
+      const rCheck = await this.pool.query(
+        `SELECT * FROM customer_restrictions
+         WHERE ($1::int > 0 AND ((identifier_type = 'phone' AND identifier_hash = ANY($2::text[])) OR phone_hash = ANY($2::text[])))
+            OR ($3::int > 0 AND ((identifier_type = 'cpf' AND identifier_hash = ANY($4::text[])) OR cpf_hash = ANY($4::text[])))`,
+        [pArr.length, pArr, cArr.length, cArr]
+      );
+      for (const r of rCheck.rows) {
+        for (const item of resultsMap.values()) {
+          const matchesPhone = item.phoneHash && (r.phone_hash === item.phoneHash || (r.identifier_type === 'phone' && r.identifier_hash === item.phoneHash));
+          const matchesCpf = item.cpfHash && (r.cpf_hash === item.cpfHash || (r.identifier_type === 'cpf' && r.identifier_hash === item.cpfHash));
+          if (matchesPhone || matchesCpf) {
+            if (!item.cpfMasked && r.cpf_masked) item.cpfMasked = r.cpf_masked;
+            if (!item.cpfHash && r.cpf_hash) item.cpfHash = r.cpf_hash;
+            if (!item.phoneMasked && r.phone_masked) item.phoneMasked = r.phone_masked;
+            if (!item.phoneHash && r.phone_hash) item.phoneHash = r.phone_hash;
+            if (r.status !== 'ativo' && (item.restrictionStatus === 'ativo' || (item.restrictionStatus === 'suspenso' && r.status === 'bloqueado'))) {
+              item.restrictionStatus = r.status as CustomerRestrictionStatus;
+              item.restrictionReason = r.reason || null;
+              item.restrictionUpdatedAt = Number(r.updated_at);
+              item.restrictionUpdatedByName = r.updated_by_admin_name || null;
+            }
+          }
+        }
+      }
+    }
+
+    return Array.from(resultsMap.values()).sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0));
+  }
+
+  public async listCustomerRestrictions(
+    filters?: ListCustomerRestrictionsFilters
+  ): Promise<CustomerRestrictionRecord[]> {
+    const conditions: string[] = [];
+    const values: any[] = [];
+
+    if (filters?.status && filters.status !== 'todos') {
+      values.push(filters.status);
+      conditions.push(`status = $${values.length}`);
+    }
+
+    if (filters?.query && filters.query.trim()) {
+      const digits = filters.query.replace(/\D/g, '');
+      if (digits.length >= 10) {
+        const pHashes = getPhoneHashCandidates(digits);
+        const cHash = digits.length === 11 ? hashIdentifier(normalizeCpfDigits(digits)) : null;
+        values.push(pHashes);
+        const pIdx = values.length;
+        if (cHash) {
+          values.push(cHash);
+          const cIdx = values.length;
+          conditions.push(
+            `(identifier_hash = ANY($${pIdx}::text[]) OR phone_hash = ANY($${pIdx}::text[]) OR identifier_hash = $${cIdx} OR cpf_hash = $${cIdx})`
+          );
+        } else {
+          conditions.push(`(identifier_hash = ANY($${pIdx}::text[]) OR phone_hash = ANY($${pIdx}::text[]))`);
+        }
+      } else {
+        values.push(`%${filters.query.trim().toLowerCase()}%`);
+        conditions.push(
+          `(LOWER(COALESCE(customer_name, '')) LIKE $${values.length} OR LOWER(identifier_masked) LIKE $${values.length})`
+        );
+      }
+    }
+
+    const limit = Math.min(Math.max(Number(filters?.limit) || 100, 1), 200);
+    values.push(limit);
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const res = await this.pool.query(
+      `SELECT * FROM customer_restrictions ${whereClause} ORDER BY updated_at DESC LIMIT $${values.length}`,
+      values
+    );
+
+    return res.rows.map((r) => this.mapRowToCustomerRestriction(r));
+  }
+
+  public async applyCustomerRestrictionAtomic(
+    params: ApplyCustomerRestrictionParams
+  ): Promise<ApplyCustomerRestrictionResult> {
+    const justification = String(params.justification || '').trim();
+    if (justification.length < 5) {
+      throw new Error('A justificativa é obrigatória (mínimo 5 caracteres).');
+    }
+
+    const targetStatus: CustomerRestrictionStatus =
+      params.action === 'bloquear'
+        ? 'bloqueado'
+        : params.action === 'suspender'
+        ? 'suspenso'
+        : 'ativo';
+
+    const actionAuditName =
+      params.action === 'bloquear'
+        ? 'customer_blocked'
+        : params.action === 'suspender'
+        ? 'customer_suspended'
+        : params.action === 'desbloquear'
+        ? 'customer_unblocked'
+        : 'customer_reactivated';
+
+    let resolvedPhoneHash: string | null = null;
+    let resolvedPhoneMasked: string | null = params.phoneMasked ? maskPhoneLGPD(params.phoneMasked) : null;
+    if (params.phone && String(params.phone).trim()) {
+      if (!isValidPhoneDigits(params.phone)) {
+        throw new Error('Telefone inválido. Informe DDD + número válido (10 ou 11 dígitos).');
+      }
+      const normPhone = normalizePhoneDigits(params.phone);
+      resolvedPhoneHash = hashIdentifier(normPhone);
+      resolvedPhoneMasked = maskPhoneLGPD(normPhone);
+    } else if (params.phoneHash && isValidSha256Hex(params.phoneHash)) {
+      resolvedPhoneHash = params.phoneHash.trim().toLowerCase();
+      resolvedPhoneMasked = resolvedPhoneMasked || `Tel. #${resolvedPhoneHash.slice(0, 8)}`;
+    }
+
+    let resolvedCpfHash: string | null = null;
+    let resolvedCpfMasked: string | null = params.cpfMasked ? maskCpfLGPD(params.cpfMasked) : null;
+    if (params.cpf && String(params.cpf).trim()) {
+      if (!isValidCpfDigits(params.cpf)) {
+        throw new Error('CPF inválido. Verifique os 11 dígitos informados.');
+      }
+      const normCpf = normalizeCpfDigits(params.cpf);
+      resolvedCpfHash = hashIdentifier(normCpf);
+      resolvedCpfMasked = maskCpfLGPD(normCpf);
+    } else if (params.cpfHash && isValidSha256Hex(params.cpfHash)) {
+      resolvedCpfHash = params.cpfHash.trim().toLowerCase();
+      resolvedCpfMasked = resolvedCpfMasked || `CPF #${resolvedCpfHash.slice(0, 8)}`;
+    }
+
+    const targets: Array<{
+      identifierType: CustomerRestrictionIdentifierType;
+      identifierHash: string;
+      identifierMasked: string;
+    }> = [];
+
+    if (resolvedPhoneHash && resolvedPhoneMasked) {
+      targets.push({
+        identifierType: 'phone',
+        identifierHash: resolvedPhoneHash,
+        identifierMasked: resolvedPhoneMasked,
+      });
+    }
+    if (resolvedCpfHash && resolvedCpfMasked) {
+      targets.push({
+        identifierType: 'cpf',
+        identifierHash: resolvedCpfHash,
+        identifierMasked: resolvedCpfMasked,
+      });
+    }
+
+    if (targets.length === 0) {
+      throw new Error('Informe ao menos um CPF ou telefone válido para aplicar a restrição.');
+    }
+
+    const cleanName = params.customerName ? String(params.customerName).trim().slice(0, 120) : null;
+    const maskedAdminEmail = maskEmail(params.adminEmail) || 'a***@praiapay.local';
+    const sanitizedReason = sanitizeAuditValue(justification);
+
+    return this.runInTransaction(async (client) => {
+      const now = Date.now();
+      const updatedRecords: CustomerRestrictionRecord[] = [];
+      const previousStates: ApplyCustomerRestrictionResult['previousStates'] = [];
+      const newStates: ApplyCustomerRestrictionResult['newStates'] = [];
+
+      for (const target of targets) {
+        const existingRes = await client.query(
+          `SELECT * FROM customer_restrictions
+           WHERE identifier_type = $1 AND identifier_hash = $2
+           FOR UPDATE`,
+          [target.identifierType, target.identifierHash]
+        );
+        const existing = existingRes.rows[0];
+        const prevStatus: CustomerRestrictionStatus = existing ? (existing.status as CustomerRestrictionStatus) : 'ativo';
+
+        previousStates.push({
+          identifierType: target.identifierType,
+          identifierMasked: existing?.identifier_masked || target.identifierMasked,
+          status: prevStatus,
+        });
+
+        const recordId = existing?.id || `crest_${now}_${crypto.randomBytes(4).toString('hex')}`;
+        const upsertRes = await client.query(
+          `INSERT INTO customer_restrictions (
+             id, identifier_type, identifier_hash, identifier_masked, customer_name,
+             phone_hash, phone_masked, cpf_hash, cpf_masked,
+             status, reason, updated_by_admin_id, updated_by_admin_name, updated_by_admin_email,
+             created_at, updated_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+           ON CONFLICT (identifier_type, identifier_hash) DO UPDATE SET
+             identifier_masked = EXCLUDED.identifier_masked,
+             customer_name = COALESCE(EXCLUDED.customer_name, customer_restrictions.customer_name),
+             phone_hash = COALESCE(EXCLUDED.phone_hash, customer_restrictions.phone_hash),
+             phone_masked = COALESCE(EXCLUDED.phone_masked, customer_restrictions.phone_masked),
+             cpf_hash = COALESCE(EXCLUDED.cpf_hash, customer_restrictions.cpf_hash),
+             cpf_masked = COALESCE(EXCLUDED.cpf_masked, customer_restrictions.cpf_masked),
+             status = EXCLUDED.status,
+             reason = EXCLUDED.reason,
+             updated_by_admin_id = EXCLUDED.updated_by_admin_id,
+             updated_by_admin_name = EXCLUDED.updated_by_admin_name,
+             updated_by_admin_email = EXCLUDED.updated_by_admin_email,
+             updated_at = EXCLUDED.updated_at
+           RETURNING *`,
+          [
+            recordId,
+            target.identifierType,
+            target.identifierHash,
+            target.identifierMasked,
+            cleanName,
+            resolvedPhoneHash,
+            resolvedPhoneMasked,
+            resolvedCpfHash,
+            resolvedCpfMasked,
+            targetStatus,
+            sanitizedReason,
+            params.adminId,
+            params.adminName,
+            maskedAdminEmail,
+            now,
+            now,
+          ]
+        );
+
+        const mapped = this.mapRowToCustomerRestriction(upsertRes.rows[0]);
+        updatedRecords.push(mapped);
+        newStates.push({
+          identifierType: target.identifierType,
+          identifierMasked: mapped.identifierMasked,
+          status: mapped.status,
+        });
+      }
+
+      const primaryTarget = targets[0];
+      const auditTargetId = `customer_${primaryTarget.identifierType}_${primaryTarget.identifierHash.slice(0, 12)}`;
+      const audit = await this.recordAdminAuditLogWithClient(client, {
+        adminId: params.adminId,
+        adminName: params.adminName,
+        adminEmail: params.adminEmail,
+        targetType: 'customer',
+        targetId: auditTargetId,
+        action: actionAuditName,
+        previousState: { states: previousStates },
+        newState: {
+          states: newStates,
+          status: targetStatus,
+          ...(cleanName ? { customerName: cleanName } : {}),
+        },
+        justification: sanitizedReason || undefined,
+        ipAddress: params.ipAddress || undefined,
+      });
+
+      return {
+        records: updatedRecords,
+        status: targetStatus,
+        action: params.action,
+        previousStates,
+        newStates,
+        auditLogId: audit.id,
       };
     });
   }

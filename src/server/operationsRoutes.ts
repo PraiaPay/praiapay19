@@ -50,6 +50,8 @@ import {
   PosUnderpaymentError,
   toCents,
 } from './utils/financialMath.js';
+import { respondIfCustomerRestricted } from './customerRestrictionGuard.js';
+import { hashIdentifier, isValidCpfDigits, normalizeCpfDigits } from '../utils/customerIdentifier.js';
 
 export { getClientIp };
 export const operationsRouter = Router();
@@ -1963,6 +1965,10 @@ operationsRouter.get('/comandas/my-active', async (req: Request, res: Response) 
     // Caso 3: Token de comanda autêntico e assinado criptograficamente
     const { kioskId, umbrellaNumber, phoneHash } = auth.comandaSession;
 
+    if (await respondIfCustomerRestricted(res, { phoneHash, kioskId, umbrellaNumber })) {
+      return;
+    }
+
     const umbrella = await operationsStorage.getUmbrella(kioskId, umbrellaNumber);
     if (!umbrella || umbrella.status === 'Livre') {
       const closedReceipt = operationsStorage.getLatestClosedReceipt
@@ -2102,6 +2108,16 @@ operationsRouter.post('/comandas/call-attendant', async (req: Request, res: Resp
     }
 
     const { kioskId: sessionKioskId, umbrellaNumber: sessionUmbrellaNumber, phoneHash } = auth.comandaSession;
+
+    if (
+      await respondIfCustomerRestricted(res, {
+        phoneHash,
+        kioskId: sessionKioskId,
+        umbrellaNumber: sessionUmbrellaNumber,
+      })
+    ) {
+      return;
+    }
 
     const requestedKioskId =
       typeof req.body?.kioskId === 'string' && req.body.kioskId.trim()
@@ -2351,6 +2367,11 @@ operationsRouter.get('/comandas/receipt/latest', async (req: Request, res: Respo
     }
 
     const { kioskId, umbrellaNumber, phoneHash } = auth.comandaSession;
+
+    if (await respondIfCustomerRestricted(res, { phoneHash, kioskId, umbrellaNumber })) {
+      return;
+    }
+
     if (!operationsStorage.getLatestClosedReceipt) {
       return res.status(501).json({ success: false, errorMessage: 'Armazenamento de recibos não suportado.' });
     }
@@ -2416,6 +2437,7 @@ operationsRouter.post('/comandas/checkin', async (req: Request, res: Response) =
       qrToken,
       customerName,
       customerPhone,
+      customerCpf,
       securityCode,
       peopleCount,
       limitMode,
@@ -2524,6 +2546,29 @@ operationsRouter.post('/comandas/checkin', async (req: Request, res: Response) =
       });
     }
 
+    // CPF opcional no check-in: se informado, valida formato e calcula hash SHA-256 (nunca armazena CPF bruto)
+    let customerCpfHash: string | null = null;
+    if (typeof customerCpf === 'string' && customerCpf.trim()) {
+      if (!isValidCpfDigits(customerCpf)) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'CPF informado inválido. Verifique os 11 dígitos.',
+        });
+      }
+      customerCpfHash = hashIdentifier(normalizeCpfDigits(customerCpf));
+    }
+
+    // Bloqueio / Suspensão global (validação obrigatória no backend independente de quiosque, QR ou dispositivo)
+    if (
+      await respondIfCustomerRestricted(res, {
+        phone: customerPhone.trim(),
+        phoneHashes: [expectedPhoneHash, check.payload.contactHash],
+        cpfHash: customerCpfHash,
+      })
+    ) {
+      return;
+    }
+
     // Se o cliente não forneceu PIN de 4 dígitos, gera um aleatório seguro (NUNCA usa 4321 fixo)
     const pin = securityCode && /^\d{4}$/.test(String(securityCode).trim())
       ? String(securityCode).trim()
@@ -2592,6 +2637,7 @@ operationsRouter.post('/comandas/checkin', async (req: Request, res: Response) =
         isContinuationAuthorized: false,
         requireRegisteredContext: true,
         allowSamePhoneResumption: true,
+        customerCpfHash,
       };
 
       if (typeof operationsStorage.openOrResumeComandaAtomic === 'function') {
@@ -2771,6 +2817,16 @@ operationsRouter.get('/orders', async (req: Request, res: Response) => {
         });
       }
 
+      if (
+        await respondIfCustomerRestricted(res, {
+          phoneHash: auth.comandaSession.phoneHash,
+          kioskId: auth.comandaSession.kioskId,
+          umbrellaNumber: auth.comandaSession.umbrellaNumber,
+        })
+      ) {
+        return;
+      }
+
       const since = req.query.since ? Number(req.query.since) : undefined;
       // FORÇA o umbrellaNumber para o número autorizado da sessão (ignora adulteração na query)
       const authorizedUmbrella = auth.comandaSession.umbrellaNumber;
@@ -2857,6 +2913,15 @@ operationsRouter.post('/orders', async (req: Request, res: Response) => {
       }
       // Sobrescreve com o guarda-sol legítimo do token criptográfico
       num = auth.comandaSession.umbrellaNumber;
+      if (
+        await respondIfCustomerRestricted(res, {
+          phoneHash: auth.comandaSession.phoneHash,
+          kioskId: auth.comandaSession.kioskId,
+          umbrellaNumber: num,
+        })
+      ) {
+        return;
+      }
     } else if (auth.operatorSession) {
       if (auth.operatorSession.kioskId !== kioskId.trim()) {
         return res.status(403).json({
@@ -3033,6 +3098,15 @@ operationsRouter.post('/orders/batch', async (req: Request, res: Response) => {
         });
       }
       num = auth.comandaSession.umbrellaNumber;
+      if (
+        await respondIfCustomerRestricted(res, {
+          phoneHash: auth.comandaSession.phoneHash,
+          kioskId: auth.comandaSession.kioskId,
+          umbrellaNumber: num,
+        })
+      ) {
+        return;
+      }
     } else if (auth.operatorSession) {
       if (auth.operatorSession.kioskId !== kioskId.trim()) {
         return res.status(403).json({
@@ -3315,6 +3389,15 @@ const handleOrderDeliveryConfirmation = async (req: Request, res: Response) => {
           errorMessage: 'Acesso negado: sua comanda não pertence a este quiosque.',
         });
       }
+      if (
+        await respondIfCustomerRestricted(res, {
+          phoneHash: auth.comandaSession.phoneHash,
+          kioskId: auth.comandaSession.kioskId,
+          umbrellaNumber: auth.comandaSession.umbrellaNumber,
+        })
+      ) {
+        return;
+      }
 
       const updatedOrder = await operationsStorage.confirmOrderReceipt({
         kioskId: kioskId.trim(),
@@ -3406,6 +3489,18 @@ operationsRouter.post('/comandas/request-closing', async (req: Request, res: Res
       });
     }
 
+    if (!isAuthorizedOperator && isAuthorizedClient && auth.comandaSession) {
+      if (
+        await respondIfCustomerRestricted(res, {
+          phoneHash: auth.comandaSession.phoneHash,
+          kioskId: auth.comandaSession.kioskId,
+          umbrellaNumber: auth.comandaSession.umbrellaNumber,
+        })
+      ) {
+        return;
+      }
+    }
+
     const activeCheck = await ensureKioskActiveForCommercialOperation(kioskId.trim());
     if (!activeCheck.allowed) {
       return res.status(activeCheck.statusCode).json({
@@ -3486,6 +3581,18 @@ operationsRouter.post('/comandas/request-zero-consumption-closing', async (req: 
         success: false,
         errorMessage: 'Acesso não autorizado: é necessário token da comanda para solicitar o encerramento sem consumo.',
       });
+    }
+
+    if (!isAuthorizedOperator && isAuthorizedClient && auth.comandaSession) {
+      if (
+        await respondIfCustomerRestricted(res, {
+          phoneHash: auth.comandaSession.phoneHash,
+          kioskId: auth.comandaSession.kioskId,
+          umbrellaNumber: auth.comandaSession.umbrellaNumber,
+        })
+      ) {
+        return;
+      }
     }
 
     const activeCheck = await ensureKioskActiveForCommercialOperation(kioskId.trim());
@@ -3690,6 +3797,18 @@ operationsRouter.post('/comandas/cancel-closing', async (req: Request, res: Resp
         success: false,
         errorMessage: 'Acesso não autorizado. É necessário fornecer um comandaToken assinado ou sessão válida de operador.',
       });
+    }
+
+    if (!isAuthorizedOperator && isAuthorizedClient && auth.comandaSession) {
+      if (
+        await respondIfCustomerRestricted(res, {
+          phoneHash: auth.comandaSession.phoneHash,
+          kioskId: auth.comandaSession.kioskId,
+          umbrellaNumber: auth.comandaSession.umbrellaNumber,
+        })
+      ) {
+        return;
+      }
     }
 
     const requestDeviceId =

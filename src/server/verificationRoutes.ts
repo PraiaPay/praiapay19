@@ -18,6 +18,11 @@ import {
   VerificationTargetType,
 } from '../services/contactVerification/types';
 import { createMetaWhatsAppWebhookRouter } from './metaWhatsAppWebhook.js';
+import {
+  buildCustomerRestrictionMessage,
+  checkGlobalCustomerRestriction,
+  respondIfCustomerRestricted,
+} from './customerRestrictionGuard.js';
 
 export const verificationRouter = Router();
 
@@ -91,6 +96,12 @@ verificationRouter.post('/otp/send', async (req: Request, res: Response) => {
         errorCode: 'INVALID_CHANNEL',
         errorMessage: 'Canal inválido. Escolha "sms" ou "whatsapp".',
       });
+    }
+
+    if (targetType === 'cliente') {
+      if (await respondIfCustomerRestricted(res, { phone: phoneNumber.trim() })) {
+        return;
+      }
     }
 
     const clientIp = getClientIp(req);
@@ -179,6 +190,22 @@ verificationRouter.post('/otp/verify', async (req: Request, res: Response) => {
           ? 410
           : 400;
       return res.status(statusCode).json(result);
+    }
+
+    if (targetType === 'cliente' && result.serverToken?.contactType === 'phone' && result.serverToken?.contactHash) {
+      const restriction = await checkGlobalCustomerRestriction({ phoneHash: result.serverToken.contactHash });
+      if (restriction.restricted && restriction.status) {
+        const reasonCode = restriction.status === 'bloqueado' ? 'CUSTOMER_BLOCKED' : 'CUSTOMER_SUSPENDED';
+        return res.status(403).json({
+          success: false,
+          verified: false,
+          restricted: true,
+          restrictionStatus: restriction.status,
+          errorCode: reasonCode,
+          reasonCode,
+          errorMessage: buildCustomerRestrictionMessage(restriction.status),
+        });
+      }
     }
 
     return res.status(200).json(result);
@@ -330,6 +357,25 @@ verificationRouter.post('/token/validate', async (req: Request, res: Response) =
         isValid: false,
         reason: validation.reason,
       });
+    }
+
+    if (
+      validation.payload &&
+      validation.payload.targetType === 'cliente' &&
+      validation.payload.contactType === 'phone' &&
+      validation.payload.contactHash
+    ) {
+      const restriction = await checkGlobalCustomerRestriction({ phoneHash: validation.payload.contactHash });
+      if (restriction.restricted && restriction.status) {
+        const reasonCode = restriction.status === 'bloqueado' ? 'CUSTOMER_BLOCKED' : 'CUSTOMER_SUSPENDED';
+        return res.status(403).json({
+          isValid: false,
+          restricted: true,
+          restrictionStatus: restriction.status,
+          reasonCode,
+          reason: buildCustomerRestrictionMessage(restriction.status),
+        });
+      }
     }
 
     return res.status(200).json({

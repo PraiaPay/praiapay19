@@ -33,6 +33,8 @@ import type {
   BillingNoticeType,
   BillingPaymentMethod,
   BillingPaymentStatus,
+  CustomerRestrictionAction,
+  CustomerRestrictionStatus,
   MonthlyEligibilityDecision,
   OnboardingRequestStatus,
   PlatformAdminRole,
@@ -56,6 +58,13 @@ import {
 } from './billingNoticeService.js';
 import { isCycleKeyBiweekly, isCycleKeyMonthly } from './utils/financialMath.js';
 import { getBrazilDateStr } from '../utils/brazilTime.js';
+import {
+  isValidCpfDigits,
+  isValidPhoneDigits,
+  isValidSha256Hex,
+  normalizeCpfDigits,
+  normalizePhoneDigits,
+} from '../utils/customerIdentifier.js';
 
 export const adminRouter = Router();
 
@@ -2689,3 +2698,303 @@ adminRouter.post(
   }
 );
 
+// ============================================================================
+// 9. GESTÃO GLOBAL DE BLOQUEIO E SUSPENSÃO DE CLIENTES (EXCLUSIVO SUPERADMIN)
+// ============================================================================
+
+const VALID_CUSTOMER_RESTRICTION_ACTIONS = new Set<CustomerRestrictionAction>([
+  'bloquear',
+  'suspender',
+  'desbloquear',
+  'reativar',
+]);
+
+const VALID_CUSTOMER_RESTRICTION_STATUSES = new Set<CustomerRestrictionStatus | 'todos'>([
+  'todos',
+  'ativo',
+  'bloqueado',
+  'suspenso',
+]);
+
+/**
+ * GET /api/admin/customers/search?q=<cpf-ou-telefone>
+ * Pesquisa clientes por CPF ou telefone (normalizando formatação).
+ * Retorna apenas dados mascarados conforme LGPD. Exclusivo para superadmin.
+ */
+adminRouter.get(
+  '/customers/search',
+  requirePlatformAdminAuth,
+  requireAdminRole('superadmin'),
+  async (req: Request, res: Response) => {
+    try {
+      const session = (req as any).adminSession as AdminSessionPayload;
+      if (
+        await enforceAdminRateLimit(
+          res,
+          `rl:admin_customer_search:${session.adminId}`,
+          60,
+          60,
+          'Muitas consultas de clientes em sequência. Aguarde alguns segundos e tente novamente.'
+        )
+      ) {
+        return;
+      }
+
+      const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+      const digitsOnly = rawQuery.replace(/\D/g, '');
+      if (digitsOnly.length < 10) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Informe um CPF (11 dígitos) ou telefone (10 ou 11 dígitos) válido para pesquisar.',
+        });
+      }
+      if (digitsOnly.length === 11 && !isValidPhoneDigits(rawQuery) && !isValidCpfDigits(rawQuery)) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Informe um CPF ou telefone válido para pesquisar.',
+        });
+      }
+
+      if (typeof operationsStorage.searchCustomersForAdmin !== 'function') {
+        return res.status(501).json({
+          success: false,
+          errorMessage: 'Pesquisa global de clientes não disponível no storage atual.',
+        });
+      }
+
+      const customers = await operationsStorage.searchCustomersForAdmin(rawQuery);
+      return res.status(200).json({
+        success: true,
+        count: customers.length,
+        customers,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        errorMessage: sanitizeErrorMessage(err, 'Erro ao pesquisar clientes.'),
+      });
+    }
+  }
+);
+
+/**
+ * GET /api/admin/customers/restrictions
+ * Lista restrições globais de clientes (ativas ou encerradas).
+ * Exclusivo para superadmin.
+ */
+adminRouter.get(
+  '/customers/restrictions',
+  requirePlatformAdminAuth,
+  requireAdminRole('superadmin'),
+  async (req: Request, res: Response) => {
+    try {
+      const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : 'todos';
+      if (!VALID_CUSTOMER_RESTRICTION_STATUSES.has(rawStatus as CustomerRestrictionStatus | 'todos')) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Filtro de status inválido. Use: todos, ativo, bloqueado ou suspenso.',
+        });
+      }
+
+      const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : undefined;
+      const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 100;
+      const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), 200) : 100;
+
+      if (typeof operationsStorage.listCustomerRestrictions !== 'function') {
+        return res.status(501).json({
+          success: false,
+          errorMessage: 'Listagem de restrições de clientes não disponível no storage atual.',
+        });
+      }
+
+      const restrictions = await operationsStorage.listCustomerRestrictions({
+        status: rawStatus as CustomerRestrictionStatus | 'todos',
+        query: rawQuery,
+        limit,
+      });
+
+      return res.status(200).json({
+        success: true,
+        count: restrictions.length,
+        restrictions,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        errorMessage: sanitizeErrorMessage(err, 'Erro ao listar restrições de clientes.'),
+      });
+    }
+  }
+);
+
+/**
+ * POST /api/admin/customers/restrictions/action
+ * Aplica bloqueio, suspensão, desbloqueio ou reativação global de cliente.
+ * Exige justificativa obrigatória e grava trilha de auditoria LGPD. Exclusivo para superadmin.
+ */
+adminRouter.post(
+  '/customers/restrictions/action',
+  requirePlatformAdminAuth,
+  requireAdminRole('superadmin'),
+  async (req: Request, res: Response) => {
+    try {
+      const session = (req as any).adminSession as AdminSessionPayload;
+      if (
+        await enforceAdminRateLimit(
+          res,
+          `rl:admin_customer_restriction_action:${session.adminId}`,
+          30,
+          300,
+          'Muitas alterações de restrição de clientes em sequência. Aguarde alguns minutos e tente novamente.'
+        )
+      ) {
+        return;
+      }
+
+      const rawAction = typeof req.body?.action === 'string' ? req.body.action.trim().toLowerCase() : '';
+      if (!VALID_CUSTOMER_RESTRICTION_ACTIONS.has(rawAction as CustomerRestrictionAction)) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Ação inválida. Use: bloquear, suspender, desbloquear ou reativar.',
+        });
+      }
+
+      const justification = typeof req.body?.justification === 'string' ? req.body.justification.trim() : '';
+      if (justification.length < 5) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Informe uma justificativa obrigatória com pelo menos 5 caracteres.',
+        });
+      }
+      if (justification.length > 500) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'A justificativa deve ter no máximo 500 caracteres.',
+        });
+      }
+
+      const rawPhone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+      const rawPhoneHash = typeof req.body?.phoneHash === 'string' ? req.body.phoneHash.trim().toLowerCase() : '';
+      const rawPhoneMasked = typeof req.body?.phoneMasked === 'string' ? req.body.phoneMasked.trim() : '';
+      const rawCpf = typeof req.body?.cpf === 'string' ? req.body.cpf.trim() : '';
+      const rawCpfHash = typeof req.body?.cpfHash === 'string' ? req.body.cpfHash.trim().toLowerCase() : '';
+      const rawCpfMasked = typeof req.body?.cpfMasked === 'string' ? req.body.cpfMasked.trim() : '';
+      const rawCustomerName = typeof req.body?.customerName === 'string' ? req.body.customerName.trim().slice(0, 120) : null;
+
+      if (rawPhone && !isValidPhoneDigits(rawPhone)) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Telefone inválido. Informe DDD + número (10 ou 11 dígitos).',
+        });
+      }
+      if (rawCpf && !isValidCpfDigits(rawCpf)) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'CPF inválido. Verifique os 11 dígitos informados.',
+        });
+      }
+      if (rawPhoneHash && !isValidSha256Hex(rawPhoneHash)) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Identificador de telefone inválido.',
+        });
+      }
+      if (rawCpfHash && !isValidSha256Hex(rawCpfHash)) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Identificador de CPF inválido.',
+        });
+      }
+
+      const hasPhone = Boolean(rawPhone || rawPhoneHash);
+      const hasCpf = Boolean(rawCpf || rawCpfHash);
+      if (!hasPhone && !hasCpf) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Informe ao menos um CPF ou telefone do cliente.',
+        });
+      }
+
+      if (typeof operationsStorage.applyCustomerRestrictionAtomic !== 'function') {
+        return res.status(501).json({
+          success: false,
+          errorMessage: 'Gestão global de restrições não disponível no storage atual.',
+        });
+      }
+
+      const result = await operationsStorage.applyCustomerRestrictionAtomic({
+        action: rawAction as CustomerRestrictionAction,
+        phone: rawPhone ? normalizePhoneDigits(rawPhone) : null,
+        phoneHash: rawPhoneHash || null,
+        phoneMasked: rawPhoneMasked || null,
+        cpf: rawCpf ? normalizeCpfDigits(rawCpf) : null,
+        cpfHash: rawCpfHash || null,
+        cpfMasked: rawCpfMasked || null,
+        customerName: rawCustomerName || null,
+        justification,
+        adminId: session.adminId,
+        adminName: session.name || 'Superadmin',
+        adminEmail: session.email || 'admin@praiapay.local',
+        ipAddress: getClientIp(req),
+      });
+
+      const actionLabelMap: Record<CustomerRestrictionAction, string> = {
+        bloquear: 'Cliente bloqueado globalmente em todos os quiosques.',
+        suspender: 'Cliente suspenso globalmente em todos os quiosques.',
+        desbloquear: 'Cliente desbloqueado e liberado para uso do PraiaPay.',
+        reativar: 'Cliente reativado e liberado para uso do PraiaPay.',
+      };
+
+      return res.status(200).json({
+        success: true,
+        message: actionLabelMap[result.action],
+        ...result,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        errorMessage: sanitizeErrorMessage(err, 'Erro ao aplicar restrição global ao cliente.'),
+      });
+    }
+  }
+);
+
+/**
+ * GET /api/admin/customers/restrictions/audit
+ * Lista a trilha de auditoria sanitizada das operações de bloqueio/suspensão de clientes.
+ * Exclusivo para superadmin.
+ */
+adminRouter.get(
+  '/customers/restrictions/audit',
+  requirePlatformAdminAuth,
+  requireAdminRole('superadmin'),
+  async (req: Request, res: Response) => {
+    try {
+      const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 100;
+      const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), 200) : 100;
+
+      if (typeof operationsStorage.getAdminAuditLogs !== 'function') {
+        return res.status(501).json({
+          success: false,
+          errorMessage: 'Trilha de auditoria não disponível no storage atual.',
+        });
+      }
+
+      const logs = await operationsStorage.getAdminAuditLogs({
+        targetType: 'customer',
+        limit,
+      });
+
+      return res.status(200).json({
+        success: true,
+        count: logs.length,
+        logs,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        errorMessage: sanitizeErrorMessage(err, 'Erro ao carregar auditoria de restrições de clientes.'),
+      });
+    }
+  }
+);

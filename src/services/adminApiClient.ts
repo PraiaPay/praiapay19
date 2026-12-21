@@ -38,6 +38,12 @@ import type {
   RecordBillingPaymentOutcome,
   ReviewMonthlyBillingEligibilityOutcome,
   SuspendKioskDelinquencyOutcome,
+  CustomerRestrictionStatus,
+  CustomerRestrictionIdentifierType,
+  CustomerRestrictionAction,
+  CustomerRestrictionRecord,
+  CustomerSearchResultItem,
+  ApplyCustomerRestrictionResult,
 } from '../server/storage/IOperationsStorage';
 import type {
   EvaluateDelinquencyResult,
@@ -77,6 +83,12 @@ export type {
   RecordBillingPaymentOutcome,
   ReviewMonthlyBillingEligibilityOutcome,
   SuspendKioskDelinquencyOutcome,
+  CustomerRestrictionStatus,
+  CustomerRestrictionIdentifierType,
+  CustomerRestrictionAction,
+  CustomerRestrictionRecord,
+  CustomerSearchResultItem,
+  ApplyCustomerRestrictionResult,
   EvaluateDelinquencyResult,
   KioskFinancialOverview,
   BillingNoticeDispatchFailure,
@@ -1313,6 +1325,82 @@ export class AdminApiClient {
         suspensionDays: payload?.suspensionDays,
       },
     });
+  }
+
+  // ==========================================================================
+  // 6. BLOQUEIO E SUSPENSÃO GLOBAL DE CLIENTES (EXCLUSIVO SUPERADMIN)
+  // ==========================================================================
+
+  public async searchCustomers(
+    query: string
+  ): Promise<AdminApiResult<{ count: number; customers: CustomerSearchResultItem[] }>> {
+    const cleanQuery = String(query || '').trim();
+    if (!cleanQuery) {
+      return {
+        success: false,
+        statusCode: 400,
+        errorMessage: 'Informe um CPF ou telefone para pesquisar.',
+      };
+    }
+    return this.request<{ count: number; customers: CustomerSearchResultItem[] }>(
+      `/customers/search?q=${encodeURIComponent(cleanQuery)}`,
+      { method: 'GET' }
+    );
+  }
+
+  public async getCustomerRestrictions(filters?: {
+    status?: CustomerRestrictionStatus | 'todos';
+    query?: string;
+    limit?: number;
+  }): Promise<AdminApiResult<{ count: number; restrictions: CustomerRestrictionRecord[] }>> {
+    const params = new URLSearchParams();
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.query?.trim()) params.set('q', filters.query.trim());
+    if (filters?.limit !== undefined) params.set('limit', String(filters.limit));
+
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return this.request<{ count: number; restrictions: CustomerRestrictionRecord[] }>(
+      `/customers/restrictions${qs}`,
+      { method: 'GET' }
+    );
+  }
+
+  public async applyCustomerRestrictionAction(payload: {
+    action: CustomerRestrictionAction;
+    phone?: string | null;
+    phoneHash?: string | null;
+    phoneMasked?: string | null;
+    cpf?: string | null;
+    cpfHash?: string | null;
+    cpfMasked?: string | null;
+    customerName?: string | null;
+    justification: string;
+  }): Promise<AdminApiResult<ApplyCustomerRestrictionResult>> {
+    const body: Record<string, unknown> = {
+      action: payload.action,
+      justification: payload.justification.trim(),
+    };
+    if (payload.phone?.trim()) body.phone = payload.phone.trim();
+    if (payload.phoneHash?.trim()) body.phoneHash = payload.phoneHash.trim();
+    if (payload.phoneMasked?.trim()) body.phoneMasked = payload.phoneMasked.trim();
+    if (payload.cpf?.trim()) body.cpf = payload.cpf.trim();
+    if (payload.cpfHash?.trim()) body.cpfHash = payload.cpfHash.trim();
+    if (payload.cpfMasked?.trim()) body.cpfMasked = payload.cpfMasked.trim();
+    if (payload.customerName?.trim()) body.customerName = payload.customerName.trim();
+
+    return this.request<ApplyCustomerRestrictionResult>('/customers/restrictions/action', {
+      method: 'POST',
+      body,
+    });
+  }
+
+  public async getCustomerRestrictionAuditLogs(
+    limit = 100
+  ): Promise<AdminApiResult<{ count: number; logs: AdminAuditLogRecord[] }>> {
+    return this.request<{ count: number; logs: AdminAuditLogRecord[] }>(
+      `/customers/restrictions/audit?limit=${encodeURIComponent(String(limit))}`,
+      { method: 'GET' }
+    );
   }
 }
 

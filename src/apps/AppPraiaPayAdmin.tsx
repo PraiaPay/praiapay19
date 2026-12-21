@@ -36,7 +36,9 @@ import {
   ArrowLeft,
   Download,
   DollarSign,
+  UserX,
 } from 'lucide-react';
+import { AdminCustomerRestrictionsPanel } from '../components/AdminCustomerRestrictionsPanel';
 import type { KioskProfile } from '../data/kiosksData';
 import {
   adminApiClient,
@@ -62,7 +64,7 @@ import {
 } from '../services/adminApiClient';
 import { getBrazilDateTimeStr, getBrazilDisplayDateStr } from '../utils/brazilTime';
 
-export type AdminSectionTab = 'dashboard' | 'onboarding' | 'kiosks' | 'billing' | 'audit';
+export type AdminSectionTab = 'dashboard' | 'onboarding' | 'kiosks' | 'billing' | 'customers' | 'audit';
 
 export type OnboardingFilterTab =
   | 'todos'
@@ -2647,6 +2649,24 @@ export const AppPraiaPayAdmin: React.FC<AppPraiaPayAdminProps> = ({ onKiosksUpda
               </button>
             )}
 
+            {adminUser.role === 'superadmin' && (
+              <button
+                type="button"
+                data-testid="nav-customers"
+                onClick={() => setActiveSection('customers')}
+                className={`min-h-[44px] lg:w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-sm font-bold transition-colors cursor-pointer shrink-0 border-2 ${
+                  activeSection === 'customers'
+                    ? 'bg-sky-700 text-white border-sky-800 shadow-xs'
+                    : 'bg-slate-50 border-slate-200 text-slate-900 hover:bg-slate-200'
+                }`}
+              >
+                <span className="flex items-center gap-2.5 whitespace-nowrap">
+                  <UserX className="w-4 h-4 shrink-0" />
+                  <span>Bloqueio de Clientes</span>
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               data-testid="nav-audit"
@@ -2707,6 +2727,7 @@ export const AppPraiaPayAdmin: React.FC<AppPraiaPayAdminProps> = ({ onKiosksUpda
               {activeSection === 'onboarding' && 'Fila de Análise e Onboarding'}
               {activeSection === 'kiosks' && 'Quiosques Cadastrados na Plataforma'}
               {activeSection === 'billing' && 'Cobrança e Inadimplência'}
+              {activeSection === 'customers' && 'Bloqueio e Suspensão Global de Clientes'}
               {activeSection === 'audit' && 'Registros de Auditoria Oficial'}
             </span>
           </div>
@@ -4584,7 +4605,17 @@ export const AppPraiaPayAdmin: React.FC<AppPraiaPayAdminProps> = ({ onKiosksUpda
           )}
 
           {/* ================================================================= */}
-          {/* F. TRILHA DE AUDITORIA ADMINISTRATIVA                             */}
+          {/* F. BLOQUEIO E SUSPENSÃO GLOBAL DE CLIENTES (SUPERADMIN)           */}
+          {/* ================================================================= */}
+          {activeSection === 'customers' && (
+            <AdminCustomerRestrictionsPanel
+              adminRole={adminUser.role}
+              onGlobalFeedback={setGlobalFeedback}
+            />
+          )}
+
+          {/* ================================================================= */}
+          {/* G. TRILHA DE AUDITORIA ADMINISTRATIVA                             */}
           {/* ================================================================= */}
           {activeSection === 'audit' && (
             <div className="space-y-5" data-testid="admin-audit-section">

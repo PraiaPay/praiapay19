@@ -154,6 +154,7 @@ export interface OpenComandaParams {
   isContinuationAuthorized?: boolean;
   requireRegisteredContext?: boolean;
   allowSamePhoneResumption?: boolean;
+  customerCpfHash?: string | null;
 }
 
 export interface PlaceOrderParams {
@@ -687,7 +688,7 @@ export interface AdminAuditLogRecord {
   adminId: string;
   adminName: string;
   adminEmail: string;
-  targetType: 'kiosk' | 'onboarding_request' | 'admin_user' | 'system_setting' | 'billing_cycle';
+  targetType: 'kiosk' | 'onboarding_request' | 'admin_user' | 'system_setting' | 'billing_cycle' | 'customer';
   targetId: string;
   action: string;
   previousState?: string | null;
@@ -702,7 +703,7 @@ export interface CreateAdminAuditLogParams {
   adminId: string;
   adminName: string;
   adminEmail: string;
-  targetType: 'kiosk' | 'onboarding_request' | 'admin_user' | 'system_setting' | 'billing_cycle';
+  targetType: 'kiosk' | 'onboarding_request' | 'admin_user' | 'system_setting' | 'billing_cycle' | 'customer';
   targetId: string;
   action: string;
   previousState?: any;
@@ -1053,6 +1054,12 @@ export interface IOperationsStorage {
   }): Promise<AttendantCallEntry | null>;
   acceptAttendantCall?(params: AcceptAttendantCallParams): Promise<AcceptAttendantCallResult>;
   closeAttendantCall?(params: CloseAttendantCallParams): Promise<CloseAttendantCallResult>;
+
+  // Bloqueio e Suspensão Global de Clientes (Exclusivo Superadmin)
+  checkCustomerRestriction?(params: CheckCustomerRestrictionParams): Promise<CheckCustomerRestrictionResult>;
+  searchCustomersForAdmin?(query: string): Promise<CustomerSearchResultItem[]>;
+  listCustomerRestrictions?(filters?: ListCustomerRestrictionsFilters): Promise<CustomerRestrictionRecord[]>;
+  applyCustomerRestrictionAtomic?(params: ApplyCustomerRestrictionParams): Promise<ApplyCustomerRestrictionResult>;
 }
 
 export interface CreateAttendantCallParams {
@@ -1529,4 +1536,93 @@ export interface KioskFinancialHistoryResult {
   dailyCashClosings: DailyCashClosingEntry[];
 }
 
+export type CustomerRestrictionStatus = 'ativo' | 'bloqueado' | 'suspenso';
+export type CustomerRestrictionIdentifierType = 'phone' | 'cpf';
+export type CustomerRestrictionAction = 'bloquear' | 'suspender' | 'desbloquear' | 'reativar';
 
+export interface CustomerRestrictionRecord {
+  id: string;
+  identifierType: CustomerRestrictionIdentifierType;
+  identifierHash: string;
+  identifierMasked: string;
+  customerName: string | null;
+  phoneHash: string | null;
+  phoneMasked: string | null;
+  cpfHash: string | null;
+  cpfMasked: string | null;
+  status: CustomerRestrictionStatus;
+  reason: string;
+  updatedByAdminId: string;
+  updatedByAdminName: string;
+  updatedByAdminEmail: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CustomerSearchResultItem {
+  key: string;
+  customerName: string | null;
+  phoneHash: string | null;
+  phoneMasked: string | null;
+  cpfHash: string | null;
+  cpfMasked: string | null;
+  restrictionStatus: CustomerRestrictionStatus;
+  restrictionReason: string | null;
+  restrictionUpdatedAt: number | null;
+  restrictionUpdatedByName: string | null;
+  activeComandasCount: number;
+  closedReceiptsCount: number;
+  lastKioskId: string | null;
+  lastKioskName: string | null;
+  lastActivityAt: number | null;
+  source: 'restricao' | 'comanda_ativa' | 'historico' | 'misto';
+}
+
+export interface CheckCustomerRestrictionParams {
+  phone?: string | null;
+  phoneHash?: string | null;
+  phoneHashes?: string[];
+  cpf?: string | null;
+  cpfHash?: string | null;
+  cpfHashes?: string[];
+  kioskId?: string | null;
+  umbrellaNumber?: number | null;
+}
+
+export interface CheckCustomerRestrictionResult {
+  restricted: boolean;
+  status?: 'bloqueado' | 'suspenso';
+  identifierType?: CustomerRestrictionIdentifierType;
+  updatedAt?: number;
+}
+
+export interface ListCustomerRestrictionsFilters {
+  status?: CustomerRestrictionStatus | 'todos';
+  query?: string;
+  limit?: number;
+}
+
+export interface ApplyCustomerRestrictionParams {
+  action: CustomerRestrictionAction;
+  phone?: string | null;
+  phoneHash?: string | null;
+  phoneMasked?: string | null;
+  cpf?: string | null;
+  cpfHash?: string | null;
+  cpfMasked?: string | null;
+  customerName?: string | null;
+  justification: string;
+  adminId: string;
+  adminName: string;
+  adminEmail: string;
+  ipAddress?: string | null;
+}
+
+export interface ApplyCustomerRestrictionResult {
+  records: CustomerRestrictionRecord[];
+  status: CustomerRestrictionStatus;
+  action: CustomerRestrictionAction;
+  previousStates: Array<{ identifierType: CustomerRestrictionIdentifierType; identifierMasked: string; status: CustomerRestrictionStatus }>;
+  newStates: Array<{ identifierType: CustomerRestrictionIdentifierType; identifierMasked: string; status: CustomerRestrictionStatus }>;
+  auditLogId: string;
+}

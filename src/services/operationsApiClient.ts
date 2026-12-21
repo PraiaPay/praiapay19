@@ -2935,8 +2935,7 @@ export class OperationsApiClient {
       return {
         success: false,
         statusCode: 401,
-        errorMessage:
-          'Sessão de proprietário, gerente ou supervisor necessária para alterar a quantidade de guarda-sóis.',
+        errorMessage: 'Acesso exclusivo ao proprietário do quiosque',
       };
     }
 
@@ -2985,8 +2984,7 @@ export class OperationsApiClient {
       return {
         success: false,
         statusCode: 401,
-        errorMessage:
-          'Sessão autenticada de proprietário ou gerente necessária para atualizar os dados cadastrais do quiosque.',
+        errorMessage: 'Acesso exclusivo ao proprietário do quiosque',
       };
     }
 
@@ -3016,6 +3014,61 @@ export class OperationsApiClient {
       success: true,
       statusCode: res.statusCode,
       data: res.data.kiosk,
+    };
+  }
+
+  async checkKioskSettingsAccess(kioskId: string): Promise<
+    ApiResult<{
+      authorized: boolean;
+      kioskId: string;
+      role: string;
+      operatorId: string;
+      operatorName: string;
+    }>
+  > {
+    const token = this.getOperatorToken(kioskId);
+    if (!token) {
+      return {
+        success: false,
+        statusCode: 401,
+        errorMessage: 'Acesso exclusivo ao proprietário do quiosque',
+      };
+    }
+
+    const res = await this.request<{
+      success: boolean;
+      authorized: boolean;
+      kioskId: string;
+      role: string;
+      operatorId: string;
+      operatorName: string;
+    }>(`/kiosks/${encodeURIComponent(kioskId)}/settings/access`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+
+    if (!res.success || !res.data?.authorized) {
+      return {
+        success: false,
+        statusCode: res.statusCode,
+        errorMessage: res.errorMessage || 'Acesso exclusivo ao proprietário do quiosque',
+        mustChangePassword: res.mustChangePassword,
+        mustChangePin: res.mustChangePin,
+      };
+    }
+
+    return {
+      success: true,
+      statusCode: res.statusCode,
+      data: {
+        authorized: true,
+        kioskId: res.data.kioskId,
+        role: res.data.role,
+        operatorId: res.data.operatorId,
+        operatorName: res.data.operatorName,
+      },
     };
   }
 

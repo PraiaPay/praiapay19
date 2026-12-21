@@ -409,7 +409,27 @@ async function runTests() {
         whatsapp: '(21) 99222-3344',
       }),
     });
-    assert.equal(managerPutRes.status, 200, 'Gerente autenticado deve atualizar cadastro via PUT');
+    assert.equal(managerPutRes.status, 403, 'Gerente não pode editar cadastro do quiosque (exclusivo proprietário)');
+    const managerPutJson = (await managerPutRes.json()) as any;
+    assert.equal(managerPutJson.errorMessage, 'Acesso exclusivo ao proprietário do quiosque');
+
+    const ownerPutRes = await fetch(`${apiBase}/kiosks/${kioskId}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        ...validUpdatePayload,
+        name: 'Barraca do Carlos',
+        legalName: 'Carlos Dourado da Silva',
+        documentType: 'CPF',
+        documentNumber: '52998224725',
+        phone: '',
+        whatsapp: '(21) 99222-3344',
+      }),
+    });
+    assert.equal(ownerPutRes.status, 200, 'Proprietário autenticado deve atualizar cadastro via PUT');
     const afterPut = await sqliteOperationsStorage.getKiosk(kioskId);
     assert.equal(afterPut?.name, 'Barraca do Carlos');
     assert.equal(afterPut?.documentType, 'CPF');

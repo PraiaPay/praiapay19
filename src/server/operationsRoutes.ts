@@ -549,6 +549,75 @@ const requireOperatorFinancialReadAuth = createOperatorAuthMiddleware({
   allowDelinquencyFinancialReadAccess: true,
 });
 
+const OWNER_ONLY_SETTINGS_ERROR_MESSAGE = 'Acesso exclusivo ao proprietário do quiosque';
+
+/**
+ * Middleware: Exige sessão autenticada com perfil 'proprietario' vinculada ao mesmo kioskId.
+ * Nunca confia em perfil, identidade ou kioskId enviados pelo frontend como prova de autorização.
+ */
+async function requireKioskOwnerAuth(req: Request, res: Response, next: NextFunction) {
+  const authSession = (req as any).operatorSession as OperatorSessionPayload | undefined;
+  if (!authSession) {
+    return res.status(401).json({
+      success: false,
+      errorMessage: 'Autenticação de operador obrigatória. Forneça o token de sessão do quiosque.',
+    });
+  }
+
+  if (authSession.role !== 'proprietario' || authSession.sessionId || authSession.attendantId) {
+    return res.status(403).json({
+      success: false,
+      errorCode: 'OWNER_ONLY_SETTINGS_ACCESS',
+      errorMessage: OWNER_ONLY_SETTINGS_ERROR_MESSAGE,
+    });
+  }
+
+  const sessionKioskId = String(authSession.kioskId || '').trim();
+  const paramKioskId = typeof req.params?.kioskId === 'string' ? req.params.kioskId.trim() : '';
+  const bodyKioskId = typeof req.body?.kioskId === 'string' ? req.body.kioskId.trim() : '';
+  const queryKioskId = typeof req.query?.kioskId === 'string' ? req.query.kioskId.trim() : '';
+
+  if (
+    !sessionKioskId ||
+    (paramKioskId && paramKioskId !== sessionKioskId) ||
+    (bodyKioskId && bodyKioskId !== sessionKioskId) ||
+    (queryKioskId && queryKioskId !== sessionKioskId)
+  ) {
+    return res.status(403).json({
+      success: false,
+      errorCode: 'CROSS_KIOSK_FORBIDDEN',
+      errorMessage: 'Acesso negado: proprietário não possui autorização para acessar as configurações de outro quiosque.',
+    });
+  }
+
+  // Revalidação direta no banco (PostgreSQL/SQLite) para impedir bypass por rebaixamento/reatribuição
+  const opState = await operationsStorage.getOperatorSecurityState(authSession.operatorId);
+  if (opState.exists) {
+    if (!opState.active) {
+      return res.status(401).json({
+        success: false,
+        errorMessage: 'Acesso negado: sessão revogada ou proprietário desativado.',
+      });
+    }
+    if (opState.role !== 'proprietario') {
+      return res.status(403).json({
+        success: false,
+        errorCode: 'OWNER_ONLY_SETTINGS_ACCESS',
+        errorMessage: OWNER_ONLY_SETTINGS_ERROR_MESSAGE,
+      });
+    }
+    if (opState.kioskId && opState.kioskId.trim() !== sessionKioskId) {
+      return res.status(403).json({
+        success: false,
+        errorCode: 'CROSS_KIOSK_FORBIDDEN',
+        errorMessage: 'Acesso negado: proprietário não possui autorização para acessar as configurações de outro quiosque.',
+      });
+    }
+  }
+
+  next();
+}
+
 // ============================================================================
 // 0. AUTENTICAÇÃO DE OPERADOR DE QUIOSQUE
 // ============================================================================
@@ -1054,18 +1123,18 @@ operationsRouter.get('/kiosks/:kioskId', async (req: Request, res: Response) => 
 /**
  * PATCH / PUT /api/kiosks/:kioskId
  * Atualiza os dados cadastrais do quiosque de forma transacional e auditada:
- * - Exige sessão autenticada de proprietário ou gerente do próprio quiosque.
+ * - Exige sessão autenticada exclusiva de proprietário do próprio quiosque.
  * - Atualiza exclusivamente campos cadastrais permitidos (nunca altera regras financeiras, status ou comissões).
  * - Registra trilha de auditoria sanitizada em attendant_audit_log.
  */
 async function updateKioskProfileHandler(req: Request, res: Response) {
   try {
     const authSession = (req as any).operatorSession as OperatorSessionPayload | undefined;
-    if (!authSession || !['proprietario', 'gerente'].includes(authSession.role)) {
+    if (!authSession || authSession.role !== 'proprietario') {
       return res.status(403).json({
         success: false,
-        errorMessage:
-          'Acesso negado: apenas proprietário ou gerente podem editar os dados cadastrais do quiosque.',
+        errorCode: 'OWNER_ONLY_SETTINGS_ACCESS',
+        errorMessage: OWNER_ONLY_SETTINGS_ERROR_MESSAGE,
       });
     }
 
@@ -1224,8 +1293,40 @@ async function updateKioskProfileHandler(req: Request, res: Response) {
   }
 }
 
-operationsRouter.patch('/kiosks/:kioskId', requireOperatorAuth, updateKioskProfileHandler);
-operationsRouter.put('/kiosks/:kioskId', requireOperatorAuth, updateKioskProfileHandler);
+/**
+ * GET /api/kiosks/:kioskId/settings/access
+ * Endpoint autoritativo de autorização para a tela Configurações do AppQuiosque.
+ * Somente usuário autenticado com perfil 'proprietario' vinculado ao mesmo kioskId recebe HTTP 200.
+ */
+operationsRouter.get(
+  '/kiosks/:kioskId/settings/access',
+  requireOperatorAuth,
+  requireKioskOwnerAuth,
+  async (req: Request, res: Response) => {
+    const authSession = (req as any).operatorSession as OperatorSessionPayload;
+    return res.status(200).json({
+      success: true,
+      authorized: true,
+      kioskId: authSession.kioskId,
+      role: 'proprietario',
+      operatorId: authSession.operatorId,
+      operatorName: authSession.name || 'Proprietário',
+    });
+  }
+);
+
+operationsRouter.patch(
+  '/kiosks/:kioskId',
+  requireOperatorAuth,
+  requireKioskOwnerAuth,
+  updateKioskProfileHandler
+);
+operationsRouter.put(
+  '/kiosks/:kioskId',
+  requireOperatorAuth,
+  requireKioskOwnerAuth,
+  updateKioskProfileHandler
+);
 
 /**
  * GET /api/kiosks/:kioskId/menu
@@ -1848,20 +1949,22 @@ operationsRouter.patch(
 /**
  * PATCH /api/kiosks/:kioskId/umbrellas/total
  * Persiste a alteração da quantidade de guarda-sóis do quiosque de forma transacional:
- * - Exige sessão autenticada de proprietário, gerente ou supervisor vinculada ao mesmo quiosque.
+ * - Exige sessão autenticada exclusiva de proprietário vinculada ao mesmo quiosque.
  * - Cria novos registros (com umbrella_id e QR v1 ativo) apenas para numerações inéditas.
  * - Preserva integralmente identificadores e QR Codes já existentes, sem duplicar nem invalidar.
  */
 operationsRouter.patch(
   '/kiosks/:kioskId/umbrellas/total',
   requireOperatorAuth,
+  requireKioskOwnerAuth,
   async (req: Request, res: Response) => {
     try {
       const authSession = (req as any).operatorSession as OperatorSessionPayload | undefined;
-      if (!authSession || !['proprietario', 'gerente', 'supervisor'].includes(authSession.role)) {
+      if (!authSession || authSession.role !== 'proprietario') {
         return res.status(403).json({
           success: false,
-          errorMessage: 'Acesso negado: apenas proprietário, gerente ou supervisor podem alterar a quantidade de guarda-sóis.',
+          errorCode: 'OWNER_ONLY_SETTINGS_ACCESS',
+          errorMessage: OWNER_ONLY_SETTINGS_ERROR_MESSAGE,
         });
       }
 

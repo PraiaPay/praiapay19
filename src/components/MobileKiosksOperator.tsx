@@ -191,6 +191,10 @@ export const MobileKiosksOperator: React.FC<MobileKiosksOperatorProps> = ({
       return;
     }
     lastHandledNavNonceRef.current = navigateToScreenRequest.nonce;
+    if (navigateToScreenRequest.screen === 'configuracoes') {
+      void requestOpenSettings();
+      return;
+    }
     if (currentScreen !== navigateToScreenRequest.screen) {
       setScreenHistory((prev) => [...prev, currentScreen]);
       setCurrentScreen(navigateToScreenRequest.screen);
@@ -202,8 +206,14 @@ export const MobileKiosksOperator: React.FC<MobileKiosksOperatorProps> = ({
     return firstOccupied ? firstOccupied.umbrellaNumber : 14;
   });
   const [closingSuccessFeedback, setClosingSuccessFeedback] = useState<string | null>(null);
+  const [settingsAccessError, setSettingsAccessError] = useState<string | null>(null);
+  const [isCheckingSettingsAccess, setIsCheckingSettingsAccess] = useState<boolean>(false);
+  const [verifiedSettingsKioskId, setVerifiedSettingsKioskId] = useState<string | null>(null);
+  const pendingOpenSettingsAfterOwnerLoginRef = useRef<boolean>(false);
   const [showAttendantLoginModal, setShowAttendantLoginModal] = useState<boolean>(false);
   const [loginModalInitialMode, setLoginModalInitialMode] = useState<'owner' | 'login' | 'pairing'>('login');
+
+  const OWNER_ONLY_SETTINGS_MESSAGE = 'Acesso exclusivo ao proprietário do quiosque';
 
   // Estado de segurança sincronizado com operationsApiClient (troca obrigatória de senha, PIN e sessão expirada)
   const [sessionMeta, setSessionMeta] = useState<OperatorSessionMeta | null>(() =>
@@ -322,8 +332,40 @@ export const MobileKiosksOperator: React.FC<MobileKiosksOperatorProps> = ({
       void operationsApiClient.getKiosk(activeKiosk.id);
     }
 
+    setVerifiedSettingsKioskId(null);
+    setSettingsAccessError(null);
     return unsubscribe;
   }, [activeKiosk.id]);
+
+  // Verifica autorização no backend se o usuário chegar diretamente à tela 'configuracoes'
+  useEffect(() => {
+    if (currentScreen !== 'configuracoes') return;
+    if (verifiedSettingsKioskId === activeKiosk.id) return;
+    const token = operationsApiClient.getOperatorToken(activeKiosk.id);
+    if (!token) return;
+
+    let cancelled = false;
+    void (async () => {
+      setIsCheckingSettingsAccess(true);
+      const res = await operationsApiClient.checkKioskSettingsAccess(activeKiosk.id);
+      if (cancelled) return;
+      setIsCheckingSettingsAccess(false);
+      if (res.success && res.data?.authorized && res.data.role === 'proprietario' && res.data.kioskId === activeKiosk.id) {
+        setVerifiedSettingsKioskId(activeKiosk.id);
+        setSettingsAccessError(null);
+      } else if (res.statusCode === 401) {
+        setVerifiedSettingsKioskId(null);
+        setIsSessionExpired(true);
+      } else {
+        setVerifiedSettingsKioskId(null);
+        setSettingsAccessError(res.errorMessage || OWNER_ONLY_SETTINGS_MESSAGE);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentScreen, activeKiosk.id, verifiedSettingsKioskId, currentAttendant?.id, currentAttendant?.role]);
 
   const triggerImmediateKioskRefresh = async (targetKioskId?: string) => {
     const kId = (targetKioskId || activeKiosk.id || '').trim();
@@ -397,7 +439,52 @@ export const MobileKiosksOperator: React.FC<MobileKiosksOperatorProps> = ({
     isAccessBlockedNextDay: false,
   };
 
+  const requestOpenSettings = async (targetKioskIdOverride?: string) => {
+    const targetKioskId = (targetKioskIdOverride || activeKiosk.id || '').trim();
+    if (!targetKioskId) return;
+
+    const token = operationsApiClient.getOperatorToken(targetKioskId);
+    if (!token) {
+      setVerifiedSettingsKioskId(null);
+      setSettingsAccessError(OWNER_ONLY_SETTINGS_MESSAGE);
+      pendingOpenSettingsAfterOwnerLoginRef.current = true;
+      setLoginModalInitialMode('owner');
+      setShowAttendantLoginModal(true);
+      return;
+    }
+
+    setIsCheckingSettingsAccess(true);
+    const res = await operationsApiClient.checkKioskSettingsAccess(targetKioskId);
+    setIsCheckingSettingsAccess(false);
+
+    if (
+      res.success &&
+      res.data?.authorized &&
+      res.data.role === 'proprietario' &&
+      res.data.kioskId === targetKioskId
+    ) {
+      setSettingsAccessError(null);
+      setVerifiedSettingsKioskId(targetKioskId);
+      setScreenHistory((prev) => (currentScreen === 'configuracoes' ? prev : [...prev, currentScreen]));
+      setCurrentScreen('configuracoes');
+      return;
+    }
+
+    setVerifiedSettingsKioskId(null);
+    if (res.statusCode === 401) {
+      setIsSessionExpired(true);
+      setSettingsAccessError(OWNER_ONLY_SETTINGS_MESSAGE);
+      return;
+    }
+
+    setSettingsAccessError(res.errorMessage || OWNER_ONLY_SETTINGS_MESSAGE);
+  };
+
   const navigateTo = (screen: KioskScreenState) => {
+    if (screen === 'configuracoes') {
+      void requestOpenSettings();
+      return;
+    }
     setScreenHistory((prev) => [...prev, currentScreen]);
     setCurrentScreen(screen);
   };
@@ -978,13 +1065,30 @@ export const MobileKiosksOperator: React.FC<MobileKiosksOperatorProps> = ({
         });
         setShowAttendantLoginModal(false);
         setIsSessionExpired(false);
-        if (!session.mustChangePassword && !session.mustChangePin) {
+        setVerifiedSettingsKioskId(null);
+        if (session.role === 'proprietario' && !session.mustChangePassword && !session.mustChangePin) {
+          setSettingsAccessError(null);
+          const shouldOpenSettings = pendingOpenSettingsAfterOwnerLoginRef.current;
+          pendingOpenSettingsAfterOwnerLoginRef.current = false;
           void triggerImmediateKioskRefresh(targetKiosk);
+          if (shouldOpenSettings) {
+            void requestOpenSettings(targetKiosk);
+          }
+        } else {
+          pendingOpenSettingsAfterOwnerLoginRef.current = false;
+          if (!session.mustChangePassword && !session.mustChangePin) {
+            void triggerImmediateKioskRefresh(targetKiosk);
+          }
         }
       }}
       onLogout={async () => {
         await operationsApiClient.logoutAttendant(activeKiosk.id);
         setCurrentAttendant(null);
+        setVerifiedSettingsKioskId(null);
+        setSettingsAccessError(null);
+        if (currentScreen === 'configuracoes') {
+          setCurrentScreen('painel');
+        }
       }}
       onClose={() => setShowAttendantLoginModal(false)}
     />
@@ -1247,6 +1351,44 @@ export const MobileKiosksOperator: React.FC<MobileKiosksOperatorProps> = ({
 
   return (
     <div className="w-full h-full flex flex-col justify-between overflow-hidden bg-slate-50 text-slate-900 select-none">
+      {/* Alerta inline de acesso restrito às Configurações */}
+      {settingsAccessError && (
+        <div
+          role="alert"
+          data-testid="settings-access-denied-alert"
+          className="px-3 pt-2 sm:px-4 shrink-0 bg-slate-50"
+        >
+          <div className="p-3 bg-rose-50 border-2 border-rose-400 rounded-xl shadow-xs text-xs text-rose-950 flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2 min-w-0">
+              <Lock className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+              <div className="space-y-1.5 min-w-0">
+                <p className="font-black text-rose-950">{settingsAccessError}</p>
+                <button
+                  type="button"
+                  data-testid="settings-access-owner-login-btn"
+                  onClick={() => {
+                    pendingOpenSettingsAfterOwnerLoginRef.current = true;
+                    setLoginModalInitialMode('owner');
+                    setShowAttendantLoginModal(true);
+                  }}
+                  className="min-h-[36px] px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 border border-amber-700 text-slate-950 font-black text-xs cursor-pointer"
+                >
+                  Entrar como Proprietário
+                </button>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSettingsAccessError(null)}
+              className="p-1 text-rose-700 hover:text-rose-950 cursor-pointer shrink-0"
+              aria-label="Fechar aviso"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Toast de Sucesso */}
       {closingSuccessFeedback && (
         <div className="absolute top-2 left-3 right-3 z-30 p-2.5 bg-emerald-600 text-white rounded-xl shadow-lg border border-emerald-400 text-xs font-bold flex items-center justify-between gap-2 animate-fade-in">
@@ -1442,32 +1584,91 @@ export const MobileKiosksOperator: React.FC<MobileKiosksOperatorProps> = ({
         />
       )}
 
-      {/* 9. TELA: CONFIGURAÇÕES */}
-      {currentScreen === 'configuracoes' && (
-        <KioskConfiguracoesScreen
-          kiosks={kiosks}
-          activeKiosk={activeKiosk}
-          onBack={goBack}
-          onSelectKiosk={onSelectKiosk}
-          onUpdateKiosk={onUpdateKiosk}
-          onSaveKioskProfile={onSaveKioskProfile}
-          onRegisterNewKiosk={onRegisterNewKiosk}
-          onUpdateMenu={onUpdateMenu}
-          onUpdateTotalUmbrellas={onUpdateTotalUmbrellas}
-          onToggleMenuStock={onToggleMenuStock}
-          onToggleAttendantAvailability={(attId) =>
-            onToggleAttendantAvailability?.(activeKiosk.id, attId)
-          }
-          onSelectUmbrella={(num) => {
-            setSelectedUmbrellaNumber(num);
-            navigateTo('detalhes_comanda');
-          }}
-          onOpenAccessModal={() => {
-            setLoginModalInitialMode(sessionMeta ? 'login' : 'owner');
-            setShowAttendantLoginModal(true);
-          }}
-        />
-      )}
+      {/* 9. TELA: CONFIGURAÇÕES (EXCLUSIVO PROPRIETÁRIO AUTENTICADO NO BACKEND) */}
+      {currentScreen === 'configuracoes' && (() => {
+        const isClientSessionOwner =
+          Boolean(sessionMeta) &&
+          sessionMeta?.role === 'proprietario' &&
+          sessionMeta?.kioskId === activeKiosk.id;
+        const isBackendVerifiedOwner =
+          isClientSessionOwner && verifiedSettingsKioskId === activeKiosk.id;
+
+        if (!isBackendVerifiedOwner) {
+          return (
+            <div
+              data-testid="settings-owner-only-guard"
+              role="alert"
+              className="w-full h-full flex flex-col items-center justify-center p-6 bg-slate-50 text-slate-950 text-center space-y-4 select-none"
+            >
+              <div className="w-12 h-12 rounded-2xl bg-rose-100 border-2 border-rose-400 text-rose-800 flex items-center justify-center">
+                <Lock className="w-6 h-6" />
+              </div>
+              <div className="space-y-1 max-w-xs">
+                <h2 className="text-base font-black text-slate-950">
+                  {isCheckingSettingsAccess
+                    ? 'Verificando permissão do proprietário...'
+                    : OWNER_ONLY_SETTINGS_MESSAGE}
+                </h2>
+                <p className="text-xs font-semibold text-slate-700">
+                  {isCheckingSettingsAccess
+                    ? 'Validando sessão no servidor.'
+                    : 'Somente o proprietário autenticado deste quiosque pode acessar as configurações.'}
+                </p>
+              </div>
+              {!isCheckingSettingsAccess && (
+                <div className="flex flex-col gap-2 w-full max-w-xs">
+                  <button
+                    type="button"
+                    data-testid="settings-guard-owner-login-btn"
+                    onClick={() => {
+                      pendingOpenSettingsAfterOwnerLoginRef.current = true;
+                      setLoginModalInitialMode('owner');
+                      setShowAttendantLoginModal(true);
+                    }}
+                    className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 border-2 border-amber-600 text-slate-950 text-xs font-black cursor-pointer"
+                  >
+                    Entrar como Proprietário
+                  </button>
+                  <button
+                    type="button"
+                    onClick={goBack}
+                    className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+                  >
+                    Voltar ao Painel
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        }
+
+        return (
+          <KioskConfiguracoesScreen
+            kiosks={kiosks}
+            activeKiosk={activeKiosk}
+            currentRole={sessionMeta?.role || null}
+            onBack={goBack}
+            onSelectKiosk={onSelectKiosk}
+            onUpdateKiosk={onUpdateKiosk}
+            onSaveKioskProfile={onSaveKioskProfile}
+            onRegisterNewKiosk={onRegisterNewKiosk}
+            onUpdateMenu={onUpdateMenu}
+            onUpdateTotalUmbrellas={onUpdateTotalUmbrellas}
+            onToggleMenuStock={onToggleMenuStock}
+            onToggleAttendantAvailability={(attId) =>
+              onToggleAttendantAvailability?.(activeKiosk.id, attId)
+            }
+            onSelectUmbrella={(num) => {
+              setSelectedUmbrellaNumber(num);
+              navigateTo('detalhes_comanda');
+            }}
+            onOpenAccessModal={() => {
+              setLoginModalInitialMode('owner');
+              setShowAttendantLoginModal(true);
+            }}
+          />
+        );
+      })()}
 
       {/* 9B. TELA: GERENCIAMENTO DE QR CODES */}
       {currentScreen === 'qr_codes' && (

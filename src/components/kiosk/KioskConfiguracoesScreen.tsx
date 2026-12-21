@@ -12,6 +12,7 @@ import {
   UserX,
   Store,
   QrCode,
+  Lock,
 } from 'lucide-react';
 import { KioskProfile, MenuItem } from '../../data/kiosksData';
 import { KioskMenuManagementScreen } from '../KioskMenuManagementScreen';
@@ -39,6 +40,7 @@ interface KioskConfiguracoesScreenProps {
   onToggleAttendantAvailability?: (attendantId: string) => void;
   onSelectUmbrella?: (umbrellaNumber: number) => void;
   onOpenAccessModal?: () => void;
+  currentRole?: string | null;
 }
 
 type ConfigSubScreen = 'menu' | 'cardapio' | 'guardasois' | 'qr_codes' | 'cadastro' | 'atendentes';
@@ -57,8 +59,49 @@ export const KioskConfiguracoesScreen: React.FC<KioskConfiguracoesScreenProps> =
   onToggleAttendantAvailability,
   onSelectUmbrella,
   onOpenAccessModal,
+  currentRole,
 }) => {
   const [subScreen, setSubScreen] = useState<ConfigSubScreen>('menu');
+
+  if (currentRole !== undefined && currentRole !== 'proprietario') {
+    return (
+      <div
+        data-testid="settings-owner-only-guard"
+        role="alert"
+        className="w-full h-full flex flex-col items-center justify-center p-6 bg-slate-50 text-slate-950 text-center space-y-4 select-none"
+      >
+        <div className="w-12 h-12 rounded-2xl bg-rose-100 border-2 border-rose-400 text-rose-800 flex items-center justify-center">
+          <Lock className="w-6 h-6" />
+        </div>
+        <div className="space-y-1 max-w-xs">
+          <h2 className="text-base font-black text-slate-950">
+            Acesso exclusivo ao proprietário do quiosque
+          </h2>
+          <p className="text-xs font-semibold text-slate-700">
+            Entre com a conta oficial do proprietário para acessar as configurações.
+          </p>
+        </div>
+        <div className="flex flex-col gap-2 w-full max-w-xs">
+          {onOpenAccessModal && (
+            <button
+              type="button"
+              onClick={onOpenAccessModal}
+              className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 border-2 border-amber-600 text-slate-950 text-xs font-black cursor-pointer"
+            >
+              Entrar como Proprietário
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onBack}
+            className="min-h-[44px] w-full px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+          >
+            Voltar ao Painel
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   // Sub-screens render directly with a back button to the config menu!
   if (subScreen === 'cardapio') {

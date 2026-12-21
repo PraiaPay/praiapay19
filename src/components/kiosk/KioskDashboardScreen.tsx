@@ -376,6 +376,7 @@ export const KioskDashboardScreen: React.FC<KioskDashboardScreenProps> = ({
         {/* Botão de Configurações */}
         <button
           type="button"
+          data-testid="kiosk-configuracoes-btn"
           onClick={() => onNavigate('configuracoes')}
           className="w-full min-h-[44px] py-2 px-3 bg-white hover:bg-slate-100 border-2 border-slate-300 text-slate-900 rounded-xl text-sm font-bold flex items-center justify-center gap-1.5 shadow-2xs active:scale-[0.98] cursor-pointer transition-colors"
         >

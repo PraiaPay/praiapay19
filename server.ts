@@ -37,10 +37,46 @@ export function applyManagedPostgresBootstrapDefault(
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function resolveServerBindConfig(
+  argv: string[] = process.argv.slice(2),
+  env: NodeJS.ProcessEnv = process.env
+): { port: number; host: string } {
+  let cliPort: number | undefined;
+  let cliHost: string | undefined;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--port' && argv[i + 1]) {
+      const parsed = Number(argv[i + 1]);
+      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+        cliPort = parsed;
+      }
+      i += 1;
+    } else if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+        cliPort = parsed;
+      }
+    } else if (arg === '--host' && argv[i + 1]) {
+      cliHost = argv[i + 1].trim();
+      i += 1;
+    } else if (arg.startsWith('--host=')) {
+      cliHost = arg.slice('--host='.length).trim();
+    }
+  }
+
+  const envPort = Number(env.PORT);
+  const port =
+    cliPort ??
+    (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535 ? envPort : 3000);
+  const host = cliHost || '0.0.0.0';
+  return { port, host };
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  const PORT = Number(process.env.PORT) || 3000;
+  const { port: PORT, host: HOST } = resolveServerBindConfig();
   const isProduction = process.env.NODE_ENV === 'production';
 
   // Validação mandatória dos segredos criptográficos do servidor (BACKEND_SESSION_SECRET e QR_TOKEN_SECRET)
@@ -251,7 +287,7 @@ async function startServer() {
     // Modo Desenvolvimento: Conecta os middlewares do Vite para HMR e compilação em tempo real
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, host: '0.0.0.0', port: PORT },
+      server: { middlewareMode: true, host: HOST, port: PORT },
       appType: 'spa',
     });
 
@@ -305,11 +341,11 @@ async function startServer() {
   }
 
   // Inicialização do servidor
-  const httpServer = app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, HOST, () => {
     console.log(`\n======================================================`);
     console.log(`🏖️  PRAIAPAY SERVER INICIADO NA PORTA ${PORT}`);
-    console.log(`🔒  API de Verificação Segura: http://0.0.0.0:${PORT}/api/verification`);
-    console.log(`⚡  Frontend: http://0.0.0.0:${PORT}`);
+    console.log(`🔒  API de Verificação Segura: http://${HOST}:${PORT}/api/verification`);
+    console.log(`⚡  Frontend: http://${HOST}:${PORT}`);
     console.log(`======================================================\n`);
   });
 

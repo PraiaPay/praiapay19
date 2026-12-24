@@ -7,7 +7,7 @@
     "node": ">=22.5.0"
   },
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "FORCE_STORAGE_ADAPTER=sqlite tsx server.ts",
     "start": "node dist-server/server.js",
     "build:client": "vite build",
     "build:server": "node scripts/build-server.mjs",

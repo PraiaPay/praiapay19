@@ -1,4 +1,9 @@
 import type { KioskProfile, UmbrellaSession } from '../data/kiosksData';
+import {
+  areJsonValuesEqual,
+  preserveClientOrderPins,
+  preserveClientUmbrellaFields,
+} from './clientSyncStability';
 
 export const KIOSKS_STATE_STORAGE_KEY = 'praiapay_kiosks_state';
 export const ACTIVE_KIOSK_ID_STORAGE_KEY = 'praiapay_active_kiosk_id';
@@ -203,32 +208,52 @@ export function mergeKioskListEntry(
     return reconciledKiosk;
   }
 
-  return {
+  const nextMenu =
+    Array.isArray(reconciledKiosk.menu) && reconciledKiosk.menu.length > 0
+      ? areJsonValuesEqual(existingInSession.menu ?? [], reconciledKiosk.menu)
+        ? (existingInSession.menu ?? [])
+        : reconciledKiosk.menu
+      : (existingInSession.menu ?? []);
+
+  const nextUmbrellas =
+    reconciledKiosk.umbrellas && reconciledKiosk.umbrellas.length > 0
+      ? reconciledKiosk.umbrellas
+      : (existingInSession.umbrellas ?? []);
+
+  const nextOrders =
+    reconciledKiosk.orders && reconciledKiosk.orders.length > 0
+      ? reconciledKiosk.orders
+      : (existingInSession.orders ?? []);
+
+  const nextAttendants =
+    reconciledKiosk.attendants && reconciledKiosk.attendants.length > 0
+      ? reconciledKiosk.attendants
+      : (existingInSession.attendants ?? []);
+
+  const nextPendingCalls = Array.isArray(rawBackendKiosk?.pendingAttendantCalls)
+    ? areJsonValuesEqual(existingInSession.pendingAttendantCalls ?? [], rawBackendKiosk.pendingAttendantCalls)
+      ? (existingInSession.pendingAttendantCalls ?? [])
+      : rawBackendKiosk.pendingAttendantCalls
+    : (existingInSession.pendingAttendantCalls ?? []);
+
+  const nextInProgressCalls = Array.isArray(rawBackendKiosk?.inProgressAttendantCalls)
+    ? areJsonValuesEqual(existingInSession.inProgressAttendantCalls ?? [], rawBackendKiosk.inProgressAttendantCalls)
+      ? (existingInSession.inProgressAttendantCalls ?? [])
+      : rawBackendKiosk.inProgressAttendantCalls
+    : (existingInSession.inProgressAttendantCalls ?? []);
+
+  const merged: KioskProfile = {
     ...existingInSession,
     ...reconciledKiosk,
-    menu:
-      Array.isArray(reconciledKiosk.menu) && reconciledKiosk.menu.length > 0
-        ? reconciledKiosk.menu
-        : (existingInSession.menu ?? []),
-    umbrellas:
-      reconciledKiosk.umbrellas && reconciledKiosk.umbrellas.length > 0
-        ? reconciledKiosk.umbrellas
-        : (existingInSession.umbrellas ?? []),
-    orders:
-      reconciledKiosk.orders && reconciledKiosk.orders.length > 0
-        ? reconciledKiosk.orders
-        : (existingInSession.orders ?? []),
-    attendants:
-      reconciledKiosk.attendants && reconciledKiosk.attendants.length > 0
-        ? reconciledKiosk.attendants
-        : (existingInSession.attendants ?? []),
-    pendingAttendantCalls: Array.isArray(rawBackendKiosk?.pendingAttendantCalls)
-      ? rawBackendKiosk.pendingAttendantCalls
-      : (existingInSession.pendingAttendantCalls ?? []),
-    inProgressAttendantCalls: Array.isArray(rawBackendKiosk?.inProgressAttendantCalls)
-      ? rawBackendKiosk.inProgressAttendantCalls
-      : (existingInSession.inProgressAttendantCalls ?? []),
+    menu: nextMenu,
+    umbrellas: nextUmbrellas,
+    orders: nextOrders,
+    attendants: nextAttendants,
+    pendingAttendantCalls: nextPendingCalls,
+    inProgressAttendantCalls: nextInProgressCalls,
   };
+
+  return areJsonValuesEqual(existingInSession, merged) ? existingInSession : merged;
 }
 
 /**
@@ -236,6 +261,10 @@ export function mergeKioskListEntry(
  * preservando pendingAttendantCalls e inProgressAttendantCalls quando o
  * payload não trouxer os respectivos arrays e substituindo quando enviar
  * arrays válidos (inclusive vazios []).
+ * Também preserva PIN da comanda, vínculo do dispositivo, fechamento definitivo
+ * aceito e deliveryPin dos pedidos ativos do cliente quando o payload de operador
+ * chegar sanitizado (evitando piscar/desaparecer no modo split ou com sessão mista).
+ * Retorna exatamente a mesma referência quando nenhum dado mudou estruturalmente.
  */
 export function mergeRefreshedKioskEntry(
   existingKiosk: KioskProfile,
@@ -246,11 +275,29 @@ export function mergeRefreshedKioskEntry(
   const hasOperationalOrders = Array.isArray(backendKiosk.orders);
   const hasOperationalAttendants = Array.isArray(backendKiosk.attendants);
 
+  const existingUmbrellas = existingKiosk.umbrellas ?? [];
+  const existingByNumber = new Map<number, UmbrellaSession>();
+  for (const u of existingUmbrellas) {
+    if (u && typeof u.umbrellaNumber === 'number') {
+      existingByNumber.set(u.umbrellaNumber, u);
+    }
+  }
+
   let finalUmbrellas: UmbrellaSession[];
   if (hasOperationalUmbrellas) {
-    finalUmbrellas = backendKiosk.umbrellas ?? [];
+    const incomingUmbrellas = backendKiosk.umbrellas ?? [];
+    let anyUmbrellaChanged = incomingUmbrellas.length !== existingUmbrellas.length;
+    const mergedList = incomingUmbrellas.map((incoming, idx) => {
+      const prev = existingByNumber.get(incoming.umbrellaNumber);
+      const next = preserveClientUmbrellaFields(prev, incoming, currentDeviceId);
+      if (next !== prev || existingUmbrellas[idx] !== next) {
+        anyUmbrellaChanged = true;
+      }
+      return next;
+    });
+    finalUmbrellas = anyUmbrellaChanged ? mergedList : existingUmbrellas;
   } else {
-    const activeDeviceUmbrella = (existingKiosk.umbrellas ?? []).find(
+    const activeDeviceUmbrella = existingUmbrellas.find(
       (u) =>
         Boolean(
           u.registeredDeviceId &&
@@ -258,38 +305,62 @@ export function mergeRefreshedKioskEntry(
           u.status !== 'Livre'
         )
     );
-    finalUmbrellas = activeDeviceUmbrella ? [activeDeviceUmbrella] : [];
+    if (activeDeviceUmbrella) {
+      finalUmbrellas =
+        existingUmbrellas.length === 1 && existingUmbrellas[0] === activeDeviceUmbrella
+          ? existingUmbrellas
+          : [activeDeviceUmbrella];
+    } else {
+      finalUmbrellas = existingUmbrellas.length === 0 ? existingUmbrellas : [];
+    }
   }
 
+  const existingOrders = existingKiosk.orders ?? [];
   const finalOrders = hasOperationalOrders
-    ? backendKiosk.orders!
-    : (existingKiosk.orders ?? []);
+    ? preserveClientOrderPins(existingOrders, backendKiosk.orders!)
+    : existingOrders;
 
+  const existingAttendants = existingKiosk.attendants ?? [];
   const finalAttendants = hasOperationalAttendants
-    ? backendKiosk.attendants!
-    : (existingKiosk.attendants ?? []);
+    ? areJsonValuesEqual(existingAttendants, backendKiosk.attendants!)
+      ? existingAttendants
+      : backendKiosk.attendants!
+    : existingAttendants;
 
+  const existingPendingCalls = existingKiosk.pendingAttendantCalls ?? [];
   const finalPendingCalls = Array.isArray(backendKiosk.pendingAttendantCalls)
-    ? backendKiosk.pendingAttendantCalls
-    : (existingKiosk.pendingAttendantCalls ?? []);
+    ? areJsonValuesEqual(existingPendingCalls, backendKiosk.pendingAttendantCalls)
+      ? existingPendingCalls
+      : backendKiosk.pendingAttendantCalls
+    : existingPendingCalls;
 
+  const existingInProgressCalls = existingKiosk.inProgressAttendantCalls ?? [];
   const finalInProgressCalls = Array.isArray(backendKiosk.inProgressAttendantCalls)
-    ? backendKiosk.inProgressAttendantCalls
-    : (existingKiosk.inProgressAttendantCalls ?? []);
+    ? areJsonValuesEqual(existingInProgressCalls, backendKiosk.inProgressAttendantCalls)
+      ? existingInProgressCalls
+      : backendKiosk.inProgressAttendantCalls
+    : existingInProgressCalls;
 
-  return {
+  const existingMenu = existingKiosk.menu ?? [];
+  const finalMenu =
+    Array.isArray(backendKiosk.menu) && backendKiosk.menu.length > 0
+      ? areJsonValuesEqual(existingMenu, backendKiosk.menu)
+        ? existingMenu
+        : backendKiosk.menu
+      : existingMenu;
+
+  const merged: KioskProfile = {
     ...existingKiosk,
     ...backendKiosk,
-    menu:
-      Array.isArray(backendKiosk.menu) && backendKiosk.menu.length > 0
-        ? backendKiosk.menu
-        : (existingKiosk.menu ?? []),
+    menu: finalMenu,
     umbrellas: finalUmbrellas,
     orders: finalOrders,
     attendants: finalAttendants,
     pendingAttendantCalls: finalPendingCalls,
     inProgressAttendantCalls: finalInProgressCalls,
   };
+
+  return areJsonValuesEqual(existingKiosk, merged) ? existingKiosk : merged;
 }
 
 /**

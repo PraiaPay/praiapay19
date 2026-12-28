@@ -41,6 +41,7 @@ import { VerificationProofToken } from '../services/contactVerification';
 import { getDisplayableComandaPin } from '../utils/clientOrderSelectors';
 import { verificationApiClient } from '../services/contactVerification/apiClient';
 import { operationsApiClient } from '../services/operationsApiClient';
+import { areJsonValuesEqual } from '../utils/clientSyncStability';
 
 interface MobileUmbrellaCheckInProps {
   kiosk: KioskProfile;
@@ -259,11 +260,13 @@ export const MobileUmbrellaCheckIn: React.FC<MobileUmbrellaCheckInProps> = ({
   const [liveTotalUmbrellas, setLiveTotalUmbrellas] = useState<number | null>(null);
 
   // Consulta periódica da disponibilidade real de guarda-sóis no quiosque ativo
+  // Pausa quando a aba está oculta ou quando a comanda já está vinculada/travada
   useEffect(() => {
-    if (!kiosk?.id) return;
+    if (!kiosk?.id || isActiveComandaLocked) return;
     let isMounted = true;
 
     const fetchAvailability = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       try {
         const res = await operationsApiClient.getUmbrellaAvailability(kiosk.id);
         if (isMounted && res.success && res.data) {
@@ -271,9 +274,10 @@ export const MobileUmbrellaCheckIn: React.FC<MobileUmbrellaCheckInProps> = ({
           for (const item of res.data.availability) {
             map[item.umbrellaNumber] = item.status;
           }
-          setUmbrellaAvailability(map);
+          setUmbrellaAvailability((prev) => (areJsonValuesEqual(prev, map) ? prev : map));
           if (typeof res.data.totalUmbrellas === 'number' && res.data.totalUmbrellas > 0) {
-            setLiveTotalUmbrellas(res.data.totalUmbrellas);
+            const nextTotal = res.data.totalUmbrellas;
+            setLiveTotalUmbrellas((prev) => (prev === nextTotal ? prev : nextTotal));
           }
         }
       } catch {
@@ -281,13 +285,13 @@ export const MobileUmbrellaCheckIn: React.FC<MobileUmbrellaCheckInProps> = ({
       }
     };
 
-    fetchAvailability();
+    void fetchAvailability();
     const interval = setInterval(fetchAvailability, 2500);
     return () => {
       isMounted = false;
       clearInterval(interval);
     };
-  }, [kiosk?.id]);
+  }, [kiosk?.id, isActiveComandaLocked]);
 
   // Consulta disponibilidade para quiosque selecionado no modal de simulação
   useEffect(() => {

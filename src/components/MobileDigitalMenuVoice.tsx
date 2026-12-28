@@ -47,7 +47,7 @@ interface MobileDigitalMenuVoiceProps {
   onNavigateToCheckIn?: () => void;
 }
 
-export const MobileDigitalMenuVoice: React.FC<MobileDigitalMenuVoiceProps> = ({
+export const MobileDigitalMenuVoice: React.FC<MobileDigitalMenuVoiceProps> = React.memo(({
   kiosk,
   activeUmbrella,
   currentDeviceId = 'dev_primary_titular',
@@ -1596,4 +1596,4 @@ export const MobileDigitalMenuVoice: React.FC<MobileDigitalMenuVoiceProps> = ({
 
     </div>
   );
-};
+});

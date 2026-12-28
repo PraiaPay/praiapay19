@@ -37,7 +37,7 @@ function getStepIndex(status: OrderItemEntry['status']): number {
   return 0;
 }
 
-export const MobileClientOrdersTracker: React.FC<MobileClientOrdersTrackerProps> = ({
+export const MobileClientOrdersTracker: React.FC<MobileClientOrdersTrackerProps> = React.memo(({
   kiosk,
   activeUmbrella,
   onNavigateToMenu,
@@ -313,4 +313,4 @@ export const MobileClientOrdersTracker: React.FC<MobileClientOrdersTrackerProps>
       )}
     </div>
   );
-};
+});

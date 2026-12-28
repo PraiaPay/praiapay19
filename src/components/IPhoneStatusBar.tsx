@@ -9,18 +9,19 @@ interface IPhoneStatusBarProps {
   securityCode?: string;
 }
 
-export const IPhoneStatusBar: React.FC<IPhoneStatusBarProps> = ({
+export const IPhoneStatusBar: React.FC<IPhoneStatusBarProps> = React.memo(({
   umbrellaNumber = 14,
   kioskName = 'Quiosque Estrela do Mar',
   activeOrdersCount = 0,
-  securityCode = '4321',
+  securityCode = '',
 }) => {
-  const [time, setTime] = useState<string>('09:41');
+  const [time, setTime] = useState<string>(() => getBrazilTimeStr());
   const [islandExpanded, setIslandExpanded] = useState<boolean>(false);
 
   useEffect(() => {
     const updateTime = () => {
-      setTime(getBrazilTimeStr());
+      const next = getBrazilTimeStr();
+      setTime((prev) => (prev === next ? prev : next));
     };
     updateTime();
     const interval = setInterval(updateTime, 30000);
@@ -109,4 +110,4 @@ export const IPhoneStatusBar: React.FC<IPhoneStatusBarProps> = ({
       </div>
     </div>
   );
-};
+});

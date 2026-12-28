@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   AttendantCallEntry,
   KioskProfile,
@@ -31,6 +31,13 @@ import {
   reconcileKiosksWithServerList,
   sanitizeKiosksForLocalCache,
 } from './utils/kioskSyncState';
+import {
+  areJsonValuesEqual,
+  hasSameQrContext,
+  mergeClientUmbrellaAndOrdersIntoKiosk,
+  mergeKioskPublicMetadata,
+  MonotonicComandaSyncGuard,
+} from './utils/clientSyncStability';
 import {
   buildClientPwaUrlWithContext,
   clearPendingQrEntryContext,
@@ -235,6 +242,7 @@ export default function App() {
   const isCallingAttendantRef = useRef<boolean>(false);
   const isInitialSyncRef = useRef<boolean>(true);
   const kioskSyncGuardRef = useRef<MonotonicKioskSyncGuard>(new MonotonicKioskSyncGuard());
+  const comandaSyncGuardRef = useRef<MonotonicComandaSyncGuard>(new MonotonicComandaSyncGuard());
   const lastOperatorTokenByKioskRef = useRef<Map<string, string>>(new Map());
   const [operatorKioskLoadErrorByKiosk, setOperatorKioskLoadErrorByKiosk] = useState<
     Record<string, string | null>
@@ -248,6 +256,8 @@ export default function App() {
   const activeKioskIdRef = useRef<string>(activeKioskId);
   const selectedUmbrellaNumberRef = useRef<number>(selectedUmbrellaNumber);
   const validatedQrLockRef = useRef<typeof validatedQrLock>(validatedQrLock);
+  const pendingQrContextRef = useRef<QrEntryContext | null>(pendingQrContext);
+  const appModeRef = useRef<AppViewMode>(appMode);
 
   useEffect(() => {
     kiosksRef.current = kiosks;
@@ -264,6 +274,14 @@ export default function App() {
   useEffect(() => {
     validatedQrLockRef.current = validatedQrLock;
   }, [validatedQrLock]);
+
+  useEffect(() => {
+    pendingQrContextRef.current = pendingQrContext;
+  }, [pendingQrContext]);
+
+  useEffect(() => {
+    appModeRef.current = appMode;
+  }, [appMode]);
 
   // Sincronização de modo standalone PWA e preservação do contexto de entrada por QR Code
   useEffect(() => {
@@ -287,15 +305,20 @@ export default function App() {
       );
 
       if (urlContext) {
-        setPendingQrContext(urlContext);
-        await savePendingQrEntryContextAsync(urlContext);
+        const changed = !hasSameQrContext(pendingQrContextRef.current, urlContext);
+        if (changed) {
+          pendingQrContextRef.current = urlContext;
+          setPendingQrContext((prev) => (hasSameQrContext(prev, urlContext) ? prev : urlContext));
+          await savePendingQrEntryContextAsync(urlContext);
+        }
       } else if (standalone && !hasExplicitNonClientParam()) {
         const recovered = await restorePendingQrEntryContextAsync({
           search: window.location.search,
           pathname: window.location.pathname,
         });
-        if (recovered) {
-          setPendingQrContext(recovered);
+        if (recovered && !hasSameQrContext(pendingQrContextRef.current, recovered)) {
+          pendingQrContextRef.current = recovered;
+          setPendingQrContext((prev) => (hasSameQrContext(prev, recovered) ? prev : recovered));
         }
       }
     };
@@ -504,12 +527,18 @@ export default function App() {
       }
 
       const rawBackendById = new Map(backendKiosks.map((item) => [item.id, item]));
-      setKiosks((prev) =>
-        reconciled.kiosks.map((bk) => {
+      setKiosks((prev) => {
+        let anyChanged = prev.length !== reconciled.kiosks.length;
+        const nextList = reconciled.kiosks.map((bk, idx) => {
           const existingInSession = prev.find((k) => k.id === bk.id);
-          return mergeKioskListEntry(existingInSession, bk, rawBackendById.get(bk.id));
-        })
-      );
+          const merged = mergeKioskListEntry(existingInSession, bk, rawBackendById.get(bk.id));
+          if (merged !== existingInSession || prev[idx] !== merged) {
+            anyChanged = true;
+          }
+          return merged;
+        });
+        return anyChanged ? nextList : prev;
+      });
 
       reconciled.kiosks.forEach((k) => {
         (k.orders ?? []).forEach((o) => {
@@ -551,7 +580,7 @@ export default function App() {
         if (opToken && !lastOperatorTokenByKioskRef.current.has(kioskId)) {
           lastOperatorTokenByKioskRef.current.set(kioskId, opToken);
         }
-        if (!opToken) {
+        if (!opToken && appModeRef.current !== 'cliente') {
           const currentKioskObj = kiosksRef.current.find((k) => k.id === kioskId);
           const pin = currentKioskObj?.managerPin || (currentKioskObj as any)?.pin;
           if (pin) {
@@ -773,14 +802,23 @@ export default function App() {
           }
         }
 
-        // Atualiza o estado do quiosque ativo com os dados oficiais do backend, preservando dados caso o retorno seja público ou omita campos opcionais
-        setKiosks((prev) =>
-          prev.map((k) =>
-            k.id !== backendKiosk.id
-              ? k
-              : mergeRefreshedKioskEntry(k, backendKiosk, currentDeviceId)
-          )
-        );
+        // Atualiza o estado do quiosque ativo com os dados oficiais do backend.
+        // Quando a resposta for pública (sem token de operador / modo cliente), preserva
+        // integralmente comanda, pedidos e PINs da sessão autenticada e mantém a referência
+        // intacta se nenhum campo mudou (evita piscadas por polling).
+        const isPublicResponse = !Array.isArray(backendKiosk.umbrellas);
+        setKiosks((prev) => {
+          let anyChanged = false;
+          const next = prev.map((k) => {
+            if (k.id !== backendKiosk.id) return k;
+            const merged = isPublicResponse
+              ? mergeKioskPublicMetadata(k, backendKiosk)
+              : mergeRefreshedKioskEntry(k, backendKiosk, currentDeviceId);
+            if (merged !== k) anyChanged = true;
+            return merged;
+          });
+          return anyChanged ? next : prev;
+        });
         return { success: true };
       } catch {
         const errorMessage =
@@ -900,198 +938,181 @@ export default function App() {
   const cancelClosingInFlightRef = useRef<Set<string>>(new Set());
   const lastSaleIdByUmbrellaRef = useRef<Map<string, string>>(new Map());
 
-  // Recupera e sincroniza a comanda ativa e os pedidos do dispositivo atual diretamente no backend SQLite
+  // Recupera e sincroniza a comanda ativa e os pedidos do dispositivo atual diretamente no backend
   useEffect(() => {
     if (!currentDeviceId) return;
+    if (appMode !== 'cliente' && appMode !== 'split') return;
     let isMounted = true;
 
     const syncMyActiveComanda = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (isSyncingComandaOrdersRef.current) return;
       isSyncingComandaOrdersRef.current = true;
+      const syncSeq = comandaSyncGuardRef.current.startSync();
       try {
         const res = await operationsApiClient.getMyActiveComanda(currentDeviceId);
-        if (isMounted && res.success) {
-          if (!res.data) {
-            hasActiveServerComandaRef.current = false;
-            setHasConfirmedServerComanda(false);
-            setClosedReceipt(null);
-            setActiveClientAttendantCall(null);
-            return;
-          }
-          const { kioskId, umbrella, attendantCall, transferredFromUmbrellaNumber } = res.data;
-          const isServerActive = Boolean(
-            umbrella &&
-              umbrella.status !== 'Livre' &&
-              umbrella.billClosing?.status !== 'cobrado_concluido'
-          );
-          hasActiveServerComandaRef.current = isServerActive;
-          if (isServerActive && kioskId) {
-            activeKioskIdRef.current = kioskId;
-          }
-          if (isServerActive && umbrella?.umbrellaNumber) {
-            selectedUmbrellaNumberRef.current = umbrella.umbrellaNumber;
-          }
-          if (isServerActive && kioskId && umbrella?.umbrellaNumber && validatedQrLockRef.current) {
-            const matchesActiveComanda =
-              validatedQrLockRef.current.kioskId === kioskId &&
-              validatedQrLockRef.current.umbrellaNumber === umbrella.umbrellaNumber;
-            if (!matchesActiveComanda) {
-              setValidatedQrLock(null);
-              setQrValidationError(
-                'Seu guarda-sol já está vinculado. Para mudar de lugar, solicite ajuda ao atendente.'
-              );
-            } else {
-              setQrValidationError(null);
-            }
-          }
-          setHasConfirmedServerComanda(isServerActive);
-          setActiveClientAttendantCall(isServerActive ? (attendantCall ?? null) : null);
-          if (kioskId && umbrella && isServerActive) {
-            setActiveKioskId((prev) => (prev !== kioskId ? kioskId : prev));
-          }
+        if (!isMounted || !res.success) return;
+        if (!comandaSyncGuardRef.current.canApply(syncSeq)) return;
 
-          // Isolamento estrito de sessão:
-          // Se o guarda-sol possui comanda ativa em andamento (status !== 'Livre'),
-          // a sessão atual é ativa e o extrato anterior NUNCA deve sobrescrever a nova sessão.
-          if (umbrella && umbrella.status !== 'Livre') {
-            setClosedReceipt(res.data.closedReceipt || null);
-          } else if (res.data.closedReceipt) {
-            // Sessão livre: preserva extrato anterior para consulta somente-leitura pelo proprietário
-            setClosedReceipt(res.data.closedReceipt);
+        if (!res.data) {
+          if (!comandaSyncGuardRef.current.commitIfLatest(syncSeq)) return;
+          hasActiveServerComandaRef.current = false;
+          setHasConfirmedServerComanda((prev) => (prev ? false : prev));
+          setClosedReceipt((prev) => (prev === null ? prev : null));
+          setActiveClientAttendantCall((prev) => (prev === null ? prev : null));
+          return;
+        }
+
+        const { kioskId, umbrella, attendantCall, transferredFromUmbrellaNumber } = res.data;
+        const isServerActive = Boolean(
+          umbrella &&
+            umbrella.status !== 'Livre' &&
+            umbrella.billClosing?.status !== 'cobrado_concluido'
+        );
+
+        let fetchedOrders: OrderItemEntry[] | null = null;
+        if (umbrella && umbrella.umbrellaNumber && umbrella.status !== 'Livre') {
+          const ordersRes = await operationsApiClient.getOrders(kioskId, {
+            umbrellaNumber: umbrella.umbrellaNumber,
+          });
+          if (!isMounted) return;
+          if (!comandaSyncGuardRef.current.canApply(syncSeq)) return;
+          if (ordersRes.success && ordersRes.data?.orders) {
+            fetchedOrders = ordersRes.data.orders.filter((o) => o.status !== 'Arquivado');
+          }
+        }
+
+        if (!comandaSyncGuardRef.current.commitIfLatest(syncSeq)) return;
+
+        hasActiveServerComandaRef.current = isServerActive;
+        if (isServerActive && kioskId) {
+          activeKioskIdRef.current = kioskId;
+        }
+        if (isServerActive && umbrella?.umbrellaNumber) {
+          selectedUmbrellaNumberRef.current = umbrella.umbrellaNumber;
+        }
+        if (isServerActive && kioskId && umbrella?.umbrellaNumber && validatedQrLockRef.current) {
+          const matchesActiveComanda =
+            validatedQrLockRef.current.kioskId === kioskId &&
+            validatedQrLockRef.current.umbrellaNumber === umbrella.umbrellaNumber;
+          if (!matchesActiveComanda) {
+            setValidatedQrLock(null);
+            setQrValidationError(
+              'Seu guarda-sol já está vinculado. Para mudar de lugar, solicite ajuda ao atendente.'
+            );
           } else {
-            setClosedReceipt(null);
+            setQrValidationError((prev) => (prev === null ? prev : null));
+          }
+        }
+
+        setHasConfirmedServerComanda((prev) => (prev === isServerActive ? prev : isServerActive));
+        const nextCall = isServerActive ? (attendantCall ?? null) : null;
+        setActiveClientAttendantCall((prev) => (areJsonValuesEqual(prev, nextCall) ? prev : nextCall));
+        if (kioskId && umbrella && isServerActive) {
+          setActiveKioskId((prev) => (prev !== kioskId ? kioskId : prev));
+        }
+
+        // Isolamento estrito de sessão:
+        // Se o guarda-sol possui comanda ativa em andamento (status !== 'Livre'),
+        // a sessão atual é ativa e o extrato anterior NUNCA deve sobrescrever a nova sessão.
+        const nextReceipt =
+          umbrella && umbrella.status !== 'Livre'
+            ? res.data.closedReceipt || null
+            : res.data.closedReceipt || null;
+        setClosedReceipt((prev) => (areJsonValuesEqual(prev, nextReceipt) ? prev : nextReceipt));
+
+        if (
+          !pendingQrContextRef.current?.umbrellaNumber &&
+          res.data.closedReceipt &&
+          (!umbrella || umbrella.status === 'Livre')
+        ) {
+          const umbNum = res.data.closedReceipt.umbrellaNumber;
+          selectedUmbrellaNumberRef.current = umbNum;
+          setSelectedUmbrellaNumber((prev) => (prev !== umbNum ? umbNum : prev));
+        }
+
+        if (umbrella && umbrella.umbrellaNumber) {
+          const umbNum = umbrella.umbrellaNumber;
+          const prevUmbrellaNum =
+            transferredFromUmbrellaNumber && transferredFromUmbrellaNumber !== umbNum
+              ? transferredFromUmbrellaNumber
+              : null;
+          selectedUmbrellaNumberRef.current = umbNum;
+          setSelectedUmbrellaNumber((prev) => (prev !== umbNum ? umbNum : prev));
+
+          const saleKey = `${kioskId}:${umbNum}`;
+          const previousSaleId = lastSaleIdByUmbrellaRef.current.get(saleKey);
+          const currentSaleId = umbrella.activeSaleId;
+          const saleChanged = Boolean(
+            !prevUmbrellaNum && previousSaleId && currentSaleId && previousSaleId !== currentSaleId
+          );
+          if (currentSaleId && umbrella.status !== 'Livre') {
+            lastSaleIdByUmbrellaRef.current.set(saleKey, currentSaleId);
+          } else if (umbrella.status === 'Livre') {
+            lastSaleIdByUmbrellaRef.current.delete(saleKey);
           }
 
-          if (
-            !pendingQrContext?.umbrellaNumber &&
-            res.data.closedReceipt &&
-            (!umbrella || umbrella.status === 'Livre')
-          ) {
-            const umbNum = res.data.closedReceipt.umbrellaNumber;
-            selectedUmbrellaNumberRef.current = umbNum;
-            setSelectedUmbrellaNumber((prev) => (prev !== umbNum ? umbNum : prev));
-          }
-          if (umbrella && umbrella.umbrellaNumber) {
-            const umbNum = umbrella.umbrellaNumber;
-            const prevUmbrellaNum =
-              transferredFromUmbrellaNumber && transferredFromUmbrellaNumber !== umbNum
-                ? transferredFromUmbrellaNumber
-                : null;
-            selectedUmbrellaNumberRef.current = umbNum;
-            setSelectedUmbrellaNumber((prev) => (prev !== umbNum ? umbNum : prev));
-            setKiosks((prev) =>
-              prev.map((k) => {
-                if (k.id !== kioskId) return k;
-                const umbrellas = k.umbrellas ?? [];
-                const exists = umbrellas.some((u) => u.umbrellaNumber === umbNum);
-                let updatedUmbrellas = exists
-                  ? umbrellas.map((u) =>
-                      u.umbrellaNumber === umbNum
-                        ? {
-                            ...u,
-                            ...umbrella,
-                            billClosing: umbrella.billClosing,
-                            activeSaleId: umbrella.activeSaleId,
-                          }
-                        : prevUmbrellaNum && u.umbrellaNumber === prevUmbrellaNum
-                        ? { ...u, status: 'Livre' as const, customerName: '', customerPhone: '', activeSaleId: undefined, billClosing: undefined }
-                        : u
-                    )
-                  : [
-                      umbrella,
-                      ...umbrellas.map((u) =>
-                        prevUmbrellaNum && u.umbrellaNumber === prevUmbrellaNum
-                          ? { ...u, status: 'Livre' as const, customerName: '', customerPhone: '', activeSaleId: undefined, billClosing: undefined }
-                          : u
-                      ),
-                    ];
-                const updatedOrders = prevUmbrellaNum
-                  ? (k.orders ?? []).map((o) => {
-                      const orderSaleId = (o as { activeSaleId?: string }).activeSaleId;
-                      return o.umbrellaNumber === prevUmbrellaNum &&
-                        o.status !== 'Arquivado' &&
-                        (!umbrella.activeSaleId || !orderSaleId || orderSaleId === umbrella.activeSaleId)
-                        ? { ...o, umbrellaNumber: umbNum }
-                        : o;
-                    })
-                  : (k.orders ?? []);
-                return { ...k, umbrellas: updatedUmbrellas, orders: updatedOrders };
-              })
-            );
-
-            if (prevUmbrellaNum) {
-              const oldSaleKey = `${kioskId}:${prevUmbrellaNum}`;
-              const oldSaleId = lastSaleIdByUmbrellaRef.current.get(oldSaleKey);
-              if (oldSaleId) {
-                lastSaleIdByUmbrellaRef.current.set(`${kioskId}:${umbNum}`, oldSaleId);
-                lastSaleIdByUmbrellaRef.current.delete(oldSaleKey);
-              }
-              setGlobalAlert({
-                id: String(Date.now()),
-                title: 'Guarda-sol atualizado pelo atendente',
-                message: `Sua comanda foi transferida do guarda-sol #${prevUmbrellaNum} para o #${umbNum}. Todo o seu consumo e pedidos foram preservados.`,
-                type: 'info',
-                sourceApp: 'cliente',
+          // Atualização ATÔMICA única de comanda + pedidos (retorna prev se nada mudou)
+          setKiosks((prev) => {
+            let anyChanged = false;
+            const next = prev.map((k) => {
+              if (k.id !== kioskId) return k;
+              const merged = mergeClientUmbrellaAndOrdersIntoKiosk({
+                kiosk: k,
+                umbrella,
+                currentDeviceId,
+                transferredFromUmbrellaNumber: prevUmbrellaNum,
+                fetchedOrders,
+                saleChanged,
               });
-            }
+              if (merged !== k) anyChanged = true;
+              return merged;
+            });
+            return anyChanged ? next : prev;
+          });
 
-            const saleKey = `${kioskId}:${umbNum}`;
-            const previousSaleId = lastSaleIdByUmbrellaRef.current.get(saleKey);
-            const currentSaleId = umbrella.activeSaleId;
-            const saleChanged = Boolean(
-              !prevUmbrellaNum && previousSaleId && currentSaleId && previousSaleId !== currentSaleId
-            );
-            if (currentSaleId && umbrella.status !== 'Livre') {
-              lastSaleIdByUmbrellaRef.current.set(saleKey, currentSaleId);
-            } else if (umbrella.status === 'Livre') {
-              lastSaleIdByUmbrellaRef.current.delete(saleKey);
+          if (prevUmbrellaNum) {
+            const oldSaleKey = `${kioskId}:${prevUmbrellaNum}`;
+            const oldSaleId = lastSaleIdByUmbrellaRef.current.get(oldSaleKey);
+            if (oldSaleId) {
+              lastSaleIdByUmbrellaRef.current.set(`${kioskId}:${umbNum}`, oldSaleId);
+              lastSaleIdByUmbrellaRef.current.delete(oldSaleKey);
             }
-
-            // Sincroniza em tempo real os pedidos desta comanda se a sessão estiver ativa (status !== 'Livre')
-            if (umbrella.status !== 'Livre') {
-              const ordersRes = await operationsApiClient.getOrders(kioskId, { umbrellaNumber: umbNum });
-              if (isMounted && ordersRes.success && ordersRes.data?.orders) {
-                const fetchedOrders = ordersRes.data.orders.filter((o) => o.status !== 'Arquivado');
-                setKiosks((prev) =>
-                  prev.map((k) => {
-                    if (k.id !== kioskId) return k;
-                    const baseOrders = saleChanged
-                      ? clearUmbrellaOrders(k.orders ?? [], umbNum)
-                      : (k.orders ?? []);
-                    return {
-                      ...k,
-                      orders: mergePolledClientOrders(baseOrders, fetchedOrders, umbNum),
-                    };
-                  })
-                );
-              }
-            } else {
-              // Comanda livre/encerrada: limpa pedidos locais desse guarda-sol para impedir vazamento em nova comanda
-              setKiosks((prev) =>
-                prev.map((k) => {
-                  if (k.id !== kioskId) return k;
-                  return {
-                    ...k,
-                    orders: clearUmbrellaOrders(k.orders ?? [], umbNum),
-                  };
-                })
-              );
-            }
-          } else if (res.data.closedReceipt?.umbrellaNumber) {
-            const umbNum = res.data.closedReceipt.umbrellaNumber;
-            setKiosks((prev) =>
-              prev.map((k) => {
-                if (k.id !== kioskId) return k;
-                return {
-                  ...k,
-                  umbrellas: (k.umbrellas ?? []).map((u) =>
-                    u.umbrellaNumber === umbNum ? { ...u, status: 'Livre' as const } : u
-                  ),
-                  orders: clearUmbrellaOrders(k.orders ?? [], umbNum),
-                };
-              })
-            );
+            setGlobalAlert({
+              id: String(Date.now()),
+              title: 'Guarda-sol atualizado pelo atendente',
+              message: `Sua comanda foi transferida do guarda-sol #${prevUmbrellaNum} para o #${umbNum}. Todo o seu consumo e pedidos foram preservados.`,
+              type: 'info',
+              sourceApp: 'cliente',
+            });
           }
+        } else if (res.data.closedReceipt?.umbrellaNumber) {
+          const umbNum = res.data.closedReceipt.umbrellaNumber;
+          setKiosks((prev) => {
+            let anyChanged = false;
+            const next = prev.map((k) => {
+              if (k.id !== kioskId) return k;
+              const existingUmbrellas = k.umbrellas ?? [];
+              let umbrellasChanged = false;
+              const nextUmbrellas = existingUmbrellas.map((u) => {
+                if (u.umbrellaNumber === umbNum && u.status !== 'Livre') {
+                  umbrellasChanged = true;
+                  return { ...u, status: 'Livre' as const };
+                }
+                return u;
+              });
+              const clearedOrders = clearUmbrellaOrders(k.orders ?? [], umbNum);
+              const ordersChanged = !areJsonValuesEqual(k.orders ?? [], clearedOrders);
+              if (!umbrellasChanged && !ordersChanged) return k;
+              anyChanged = true;
+              return {
+                ...k,
+                umbrellas: umbrellasChanged ? nextUmbrellas : existingUmbrellas,
+                orders: ordersChanged ? clearedOrders : (k.orders ?? []),
+              };
+            });
+            return anyChanged ? next : prev;
+          });
         }
       } catch {
         // Ignora falhas transitórias de conexão
@@ -1100,13 +1121,31 @@ export default function App() {
       }
     };
 
-    syncMyActiveComanda();
+    const handleVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void syncMyActiveComanda();
+    };
+
+    void syncMyActiveComanda();
     const intervalId = setInterval(syncMyActiveComanda, 2500);
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', handleVisibilityOrFocus);
+    }
+
     return () => {
       isMounted = false;
       clearInterval(intervalId);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('focus', handleVisibilityOrFocus);
+      }
     };
-  }, [currentDeviceId]);
+  }, [currentDeviceId, appMode]);
 
 
   // Sincronização do localStorage apenas para metadados sanitizados (nunca grava comandas ou lista vazia)
@@ -1187,25 +1226,39 @@ export default function App() {
     }
   };
 
-  const activeKiosk: KioskProfile | null =
-    kiosks.length > 0
-      ? validatedQrLock && !hasActiveServerComandaRef.current
-        ? kiosks.find((k) => k.id === validatedQrLock.kioskId) || null
-        : kiosks.find((k) => k.id === activeKioskId) || kiosks[0] || null
-      : null;
+  const activeKiosk: KioskProfile | null = useMemo(() => {
+    if (kiosks.length === 0) return null;
+    if (validatedQrLock && !hasActiveServerComandaRef.current) {
+      return kiosks.find((k) => k.id === validatedQrLock.kioskId) || null;
+    }
+    return kiosks.find((k) => k.id === activeKioskId) || kiosks[0] || null;
+  }, [kiosks, validatedQrLock, activeKioskId, hasConfirmedServerComanda]);
 
   const activeUmbrellaList: UmbrellaSession[] = activeKiosk?.umbrellas ?? [];
 
-  const activeUmbrella: UmbrellaSession | null = activeKiosk
-    ? activeUmbrellaList.find((u) => u.umbrellaNumber === selectedUmbrellaNumber) || {
-        ...DEFAULT_FALLBACK_UMBRELLA,
-        umbrellaNumber: selectedUmbrellaNumber,
-        status: 'Livre',
-        registeredDeviceId: undefined,
-        customerName: '',
-        customerPhone: '',
-      }
-    : null;
+  const activeUmbrella: UmbrellaSession | null = useMemo(() => {
+    if (!activeKiosk) return null;
+    const found = (activeKiosk.umbrellas ?? []).find(
+      (u) => u.umbrellaNumber === selectedUmbrellaNumber
+    );
+    if (found) return found;
+    return {
+      ...DEFAULT_FALLBACK_UMBRELLA,
+      umbrellaNumber: selectedUmbrellaNumber,
+      status: 'Livre',
+      registeredDeviceId: undefined,
+      customerName: '',
+      customerPhone: '',
+    };
+  }, [activeKiosk, selectedUmbrellaNumber]);
+
+  const handleOpenTestModal = useCallback(() => setIsTestModalOpen(true), []);
+  const handleClearDeniedAlertOrder = useCallback(() => setDeniedAlertOrder(null), []);
+  const handleDismissQrError = useCallback(() => setQrValidationError(null), []);
+  const handleClearAttendantCallError = useCallback(() => setClientAttendantCallError(null), []);
+  const handleRefreshKiosks = useCallback(() => {
+    void syncKiosksFromServer();
+  }, [syncKiosksFromServer]);
 
   const handleSwitchDevice = (deviceId: string) => {
     setCurrentDeviceId(deviceId);
@@ -1252,6 +1305,7 @@ export default function App() {
       activeKioskIdRef.current = activeKiosk.id;
       selectedUmbrellaNumberRef.current = cleanSession.umbrellaNumber;
       hasActiveServerComandaRef.current = true;
+      comandaSyncGuardRef.current.markMutation();
       setHasConfirmedServerComanda(true);
     }
 
@@ -1334,6 +1388,7 @@ export default function App() {
         }
 
         const confirmedUmbrella = res.data;
+        comandaSyncGuardRef.current.markMutation();
         setKiosks((prev) =>
           prev.map((k) => {
             if (k.id !== activeKiosk.id) return k;
@@ -1505,6 +1560,7 @@ export default function App() {
       }
 
       const confirmedUmbrella = res.data;
+      comandaSyncGuardRef.current.markMutation();
       setKiosks((prev) =>
         prev.map((k) => {
           if (k.id !== activeKiosk.id) return k;
@@ -1570,6 +1626,7 @@ export default function App() {
 
       if (confirmedUmbrella.status === 'Livre' && umbrellaNumber === selectedUmbrellaNumber) {
         hasActiveServerComandaRef.current = false;
+        comandaSyncGuardRef.current.markMutation();
         setHasConfirmedServerComanda(false);
       }
 
@@ -1628,6 +1685,7 @@ export default function App() {
 
     const { sourceUmbrella, targetUmbrella, transfer } = res.data;
     kioskSyncGuardRef.current.markMutationApplied(activeKiosk.id);
+    comandaSyncGuardRef.current.markMutation();
 
     setKiosks((prev) =>
       prev.map((k) => {
@@ -1753,6 +1811,7 @@ export default function App() {
       alertedOrderIdsRef.current.add(confirmedOrder.id);
 
       // Atualiza o estado imediatamente com o pedido oficial confirmado pelo backend
+      comandaSyncGuardRef.current.markMutation();
       setKiosks((prev) =>
         prev.map((k) => {
           if (k.id !== activeKiosk.id) return k;
@@ -1894,6 +1953,7 @@ export default function App() {
         alertedOrderIdsRef.current.add(ord.id);
       }
 
+      comandaSyncGuardRef.current.markMutation();
       setKiosks((prev) =>
         prev.map((k) => {
           if (k.id !== activeKiosk.id) return k;
@@ -2546,6 +2606,7 @@ export default function App() {
       }
 
       const createdCall = res.data.call;
+      comandaSyncGuardRef.current.markMutation();
       setActiveClientAttendantCall(createdCall);
 
       if (appMode === 'split' || operationsApiClient.getOperatorToken(activeKiosk.id)) {
@@ -3212,28 +3273,26 @@ export default function App() {
                 onConfirmOrderReceipt={handleConfirmOrderReceipt}
                 onToggleMenuStock={handleToggleMenuStock}
                 onSwitchDevice={handleSwitchDevice}
-                onOpenTestModal={() => setIsTestModalOpen(true)}
+                onOpenTestModal={handleOpenTestModal}
                 externalActiveTab={clientActiveTab}
                 onTabChange={setClientActiveTab}
                 deniedAlertOrder={deniedAlertOrder}
-                onClearDeniedAlertOrder={() => setDeniedAlertOrder(null)}
+                onClearDeniedAlertOrder={handleClearDeniedAlertOrder}
                 requireInstalledPwa={true}
                 isStandalonePwa={isStandalone}
                 pendingQrContext={pendingQrContext}
                 validatedQrLock={validatedQrLock}
                 qrValidationError={qrValidationError}
                 isValidatingQrToken={isValidatingQrToken}
-                onDismissQrError={() => setQrValidationError(null)}
+                onDismissQrError={handleDismissQrError}
                 isSyncingKiosks={isSyncingKiosks}
-                onRefreshKiosks={() => {
-                  void syncKiosksFromServer();
-                }}
+                onRefreshKiosks={handleRefreshKiosks}
                 isRegistrationConfirmedByBackend={hasConfirmedServerComanda}
                 activeAttendantCall={activeClientAttendantCall}
                 onCallAttendant={handleCallAttendant}
                 isCallingAttendant={isCallingAttendant}
                 attendantCallError={clientAttendantCallError}
-                onClearAttendantCallError={() => setClientAttendantCallError(null)}
+                onClearAttendantCallError={handleClearAttendantCallError}
               />
             </div>
           </div>

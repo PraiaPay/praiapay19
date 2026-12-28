@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AttendantCallEntry,
   KioskProfile,
@@ -145,21 +145,58 @@ export const AppPraiaPayCliente: React.FC<AppPraiaPayClienteProps> = ({
 
   const activeTab: ClientMobileTab = externalActiveTab || internalTab;
 
-  const setActiveTab = (tab: ClientMobileTab) => {
+  // Mantém abas visitadas montadas em segundo plano (hidden) para evitar desmontagem/remontagem,
+  // perda do carrinho, categoria do cardápio, estado de divisão/taxa e piscadas ao trocar de aba.
+  const [visitedTabs, setVisitedTabs] = useState<Record<ClientMobileTab, boolean>>(() => ({
+    menu: activeTab === 'menu',
+    orders: activeTab === 'orders',
+    account: activeTab === 'account',
+  }));
+
+  useEffect(() => {
     if (!isRegistrationComplete) {
-      setShowCheckIn(true);
+      setVisitedTabs((prev) => {
+        if (prev.menu === (activeTab === 'menu') && prev.orders === (activeTab === 'orders') && prev.account === (activeTab === 'account')) {
+          return prev;
+        }
+        return {
+          menu: activeTab === 'menu',
+          orders: activeTab === 'orders',
+          account: activeTab === 'account',
+        };
+      });
       return;
     }
-    setShowCheckIn(false);
-    setInternalTab(tab);
-    if (onTabChange) onTabChange(tab);
-  };
+    setVisitedTabs((prev) => (prev[activeTab] ? prev : { ...prev, [activeTab]: true }));
+  }, [activeTab, isRegistrationComplete]);
 
-  const handleNavigateToMenuAfterCheckIn = () => {
+  const setActiveTab = useCallback(
+    (tab: ClientMobileTab) => {
+      if (!isRegistrationComplete) {
+        setShowCheckIn(true);
+        return;
+      }
+      setShowCheckIn(false);
+      setVisitedTabs((prev) => (prev[tab] ? prev : { ...prev, [tab]: true }));
+      setInternalTab(tab);
+      if (onTabChange) onTabChange(tab);
+    },
+    [isRegistrationComplete, onTabChange]
+  );
+
+  const handleNavigateToMenuAfterCheckIn = useCallback(() => {
     setShowCheckIn(false);
+    setVisitedTabs((prev) => (prev.menu ? prev : { ...prev, menu: true }));
     setInternalTab('menu');
     if (onTabChange) onTabChange('menu');
-  };
+  }, [onTabChange]);
+
+  const handleNavigateToMenu = useCallback(() => setActiveTab('menu'), [setActiveTab]);
+  const handleNavigateToCheckInIfIncomplete = useCallback(() => {
+    if (!isRegistrationComplete) setShowCheckIn(true);
+  }, [isRegistrationComplete]);
+  const handleOpenCheckIn = useCallback(() => setShowCheckIn(true), []);
+  const handleNoop = useCallback(() => {}, []);
 
   useEffect(() => {
     const wasCheckedIn = prevCheckedInRef.current;
@@ -213,12 +250,14 @@ export const AppPraiaPayCliente: React.FC<AppPraiaPayClienteProps> = ({
     }
   };
 
-  const inProgressOrders = activeUmbrella
-    ? getClientInProgressOrders(kiosk?.orders, activeUmbrella)
-    : [];
-  const deliveredOrders = activeUmbrella
-    ? getClientDeliveredOrders(kiosk?.orders, activeUmbrella)
-    : [];
+  const inProgressOrders = useMemo(
+    () => (activeUmbrella ? getClientInProgressOrders(kiosk?.orders, activeUmbrella) : []),
+    [kiosk?.orders, activeUmbrella]
+  );
+  const deliveredOrders = useMemo(
+    () => (activeUmbrella ? getClientDeliveredOrders(kiosk?.orders, activeUmbrella) : []),
+    [kiosk?.orders, activeUmbrella]
+  );
   const activeOrdersCount = inProgressOrders.length;
   const hasValidClientKioskContext = Boolean(kiosk && activeUmbrella);
 
@@ -243,7 +282,7 @@ export const AppPraiaPayCliente: React.FC<AppPraiaPayClienteProps> = ({
             umbrellaNumber={activeUmbrella?.umbrellaNumber || 0}
             kioskName={kiosk?.name || 'PraiaPay'}
             activeOrdersCount={activeOrdersCount}
-            securityCode={activeUmbrella ? (activeUmbrella.securityCode || '4321') : ''}
+            securityCode={activeUmbrella?.securityCode || ''}
           />
         ) : (
           <AndroidStatusBar />
@@ -515,7 +554,7 @@ export const AppPraiaPayCliente: React.FC<AppPraiaPayClienteProps> = ({
             currentDeviceId={currentDeviceId}
             isRegistrationConfirmedByBackend={isRegistrationConfirmedByBackend}
             onUpdateUmbrella={onUpdateUmbrella}
-            onConfirmByKiosk={onConfirmByKiosk || (() => {})}
+            onConfirmByKiosk={onConfirmByKiosk || handleNoop}
             onNavigateToMenu={handleNavigateToMenuAfterCheckIn}
             onSwitchDevice={onSwitchDevice}
           />
@@ -527,7 +566,7 @@ export const AppPraiaPayCliente: React.FC<AppPraiaPayClienteProps> = ({
             closedReceipt={closedReceipt}
             onUpdateUmbrella={onUpdateUmbrella}
             onCancelBillClosing={onCancelBillClosing}
-            onNavigateToCheckIn={() => setShowCheckIn(true)}
+            onNavigateToCheckIn={handleOpenCheckIn}
           />
         ) : showCheckIn && !isRegistrationComplete && kiosk && activeUmbrella ? (
           <MobileUmbrellaCheckIn
@@ -539,52 +578,64 @@ export const AppPraiaPayCliente: React.FC<AppPraiaPayClienteProps> = ({
             currentDeviceId={currentDeviceId}
             isRegistrationConfirmedByBackend={isRegistrationConfirmedByBackend}
             onUpdateUmbrella={onUpdateUmbrella}
-            onConfirmByKiosk={onConfirmByKiosk || (() => {})}
+            onConfirmByKiosk={onConfirmByKiosk || handleNoop}
             onNavigateToMenu={handleNavigateToMenuAfterCheckIn}
             onSwitchDevice={onSwitchDevice}
           />
         ) : kiosk && activeUmbrella ? (
           <>
-            {activeTab === 'menu' && (
-              <MobileDigitalMenuVoice
-                kiosk={kiosk}
-                activeUmbrella={activeUmbrella}
-                currentDeviceId={currentDeviceId}
-                onPlaceOrder={onPlaceOrder}
-                onPlaceOrderBatch={onPlaceOrderBatch}
-                onAcceptOrder={onAcceptOrder || (() => {})}
-                onDeliverOrder={onDeliverOrder}
-                onConfirmOrderReceipt={onConfirmOrderReceipt}
-                onToggleMenuStock={onToggleMenuStock || (() => {})}
-                onNavigateToCheckIn={() => {
-                  if (!isRegistrationComplete) setShowCheckIn(true);
-                }}
-              />
+            {(visitedTabs.menu || activeTab === 'menu') && (
+              <div
+                data-testid="client-tab-panel-menu"
+                aria-hidden={activeTab !== 'menu'}
+                className={activeTab === 'menu' ? undefined : 'hidden'}
+              >
+                <MobileDigitalMenuVoice
+                  kiosk={kiosk}
+                  activeUmbrella={activeUmbrella}
+                  currentDeviceId={currentDeviceId}
+                  onPlaceOrder={onPlaceOrder}
+                  onPlaceOrderBatch={onPlaceOrderBatch}
+                  onAcceptOrder={onAcceptOrder || handleNoop}
+                  onDeliverOrder={onDeliverOrder}
+                  onConfirmOrderReceipt={onConfirmOrderReceipt}
+                  onToggleMenuStock={onToggleMenuStock || handleNoop}
+                  onNavigateToCheckIn={handleNavigateToCheckInIfIncomplete}
+                />
+              </div>
             )}
 
-            {activeTab === 'orders' && (
-              <MobileClientOrdersTracker
-                kiosk={kiosk}
-                activeUmbrella={activeUmbrella}
-                onNavigateToMenu={() => setActiveTab('menu')}
-                onNavigateToCheckIn={() => {
-                  if (!isRegistrationComplete) setShowCheckIn(true);
-                }}
-              />
+            {(visitedTabs.orders || activeTab === 'orders') && (
+              <div
+                data-testid="client-tab-panel-orders"
+                aria-hidden={activeTab !== 'orders'}
+                className={activeTab === 'orders' ? undefined : 'hidden'}
+              >
+                <MobileClientOrdersTracker
+                  kiosk={kiosk}
+                  activeUmbrella={activeUmbrella}
+                  onNavigateToMenu={handleNavigateToMenu}
+                  onNavigateToCheckIn={handleNavigateToCheckInIfIncomplete}
+                />
+              </div>
             )}
 
-            {activeTab === 'account' && (
-              <MobileAccountSplitLimit
-                kiosk={kiosk}
-                activeUmbrella={activeUmbrella}
-                currentDeviceId={currentDeviceId}
-                closedReceipt={closedReceipt}
-                onUpdateUmbrella={onUpdateUmbrella}
-                onCancelBillClosing={onCancelBillClosing}
-                onNavigateToCheckIn={() => {
-                  if (!isRegistrationComplete) setShowCheckIn(true);
-                }}
-              />
+            {(visitedTabs.account || activeTab === 'account') && (
+              <div
+                data-testid="client-tab-panel-account"
+                aria-hidden={activeTab !== 'account'}
+                className={activeTab === 'account' ? undefined : 'hidden'}
+              >
+                <MobileAccountSplitLimit
+                  kiosk={kiosk}
+                  activeUmbrella={activeUmbrella}
+                  currentDeviceId={currentDeviceId}
+                  closedReceipt={closedReceipt}
+                  onUpdateUmbrella={onUpdateUmbrella}
+                  onCancelBillClosing={onCancelBillClosing}
+                  onNavigateToCheckIn={handleNavigateToCheckInIfIncomplete}
+                />
+              </div>
             )}
           </>
         ) : null}

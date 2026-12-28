@@ -57,7 +57,7 @@ interface MobileAccountSplitLimitProps {
   onNavigateToCheckIn?: () => void;
 }
 
-export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = ({
+export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = React.memo(({
   kiosk,
   activeUmbrella,
   currentDeviceId = 'dev_primary_titular',
@@ -1596,4 +1596,4 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
       )}
     </div>
   );
-};
+});

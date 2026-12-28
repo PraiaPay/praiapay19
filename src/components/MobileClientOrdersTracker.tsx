@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { KioskProfile, OrderItemEntry, UmbrellaSession } from '../data/kiosksData';
 import { formatOrderTime } from '../utils/brazilTime';
-import { getClientInProgressOrders, getDisplayableComandaPin, groupOrdersByOrderGroup } from '../utils/clientOrderSelectors';
+import { getClientInProgressOrders, groupOrdersByOrderGroup } from '../utils/clientOrderSelectors';
 
 interface MobileClientOrdersTrackerProps {
   kiosk: KioskProfile;
@@ -46,7 +46,6 @@ export const MobileClientOrdersTracker: React.FC<MobileClientOrdersTrackerProps>
   const isComandaOpen = activeUmbrella.status !== 'Livre';
   const inProgressOrders = getClientInProgressOrders(kiosk.orders, activeUmbrella);
   const orderGroups = groupOrdersByOrderGroup(inProgressOrders);
-  const comandaPin = getDisplayableComandaPin(kiosk.orders, activeUmbrella);
 
   return (
     <div className="space-y-4 pb-6 animate-fade-in">
@@ -71,34 +70,6 @@ export const MobileClientOrdersTracker: React.FC<MobileClientOrdersTrackerProps>
           {orderGroups.length} {orderGroups.length === 1 ? 'ativo' : 'ativos'}
         </span>
       </div>
-
-      {/* PIN exclusivo da Comanda (liberado somente após o primeiro pedido confirmado) */}
-      {isComandaOpen && comandaPin && (
-        <div
-          data-testid="orders-comanda-pin-card"
-          className="p-3.5 rounded-2xl bg-sky-50 border-2 border-sky-300 flex items-center justify-between gap-3 shadow-xs"
-        >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-[#0284C7] text-white flex items-center justify-center shrink-0">
-              <KeyRound className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <span className="text-xs font-black text-sky-950 block leading-tight">
-                PIN da Comanda (GS #{activeUmbrella.umbrellaNumber})
-              </span>
-              <span className="text-xs font-medium text-sky-900 leading-tight block">
-                Gerado aleatoriamente para esta comanda (diferente do PIN de entrega de cada pedido)
-              </span>
-            </div>
-          </div>
-          <span
-            data-testid="orders-comanda-pin-value"
-            className="px-3 py-1.5 bg-white text-sky-950 font-mono tabular-nums font-black text-base tracking-widest rounded-xl border-2 border-sky-400 shrink-0"
-          >
-            {comandaPin}
-          </span>
-        </div>
-      )}
 
       {!isComandaOpen && onNavigateToCheckIn && (
         <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-4 text-amber-950 flex items-center justify-between gap-3">
@@ -131,7 +102,7 @@ export const MobileClientOrdersTracker: React.FC<MobileClientOrdersTrackerProps>
               Nenhum pedido em andamento.
             </p>
             <p className="text-xs font-medium text-slate-700 max-w-xs mx-auto leading-relaxed">
-              Quando você enviar um pedido pelo Cardápio, acompanhe aqui o aceite, o preparo e a entrega até a confirmação pelo PIN.
+              Quando você enviar um pedido pelo Cardápio, acompanhe aqui o aceite, o preparo e a entrega. O código de confirmação da entrega aparecerá quando o pedido estiver pronto.
             </p>
           </div>
           {isComandaOpen && onNavigateToMenu && (
@@ -247,7 +218,7 @@ export const MobileClientOrdersTracker: React.FC<MobileClientOrdersTrackerProps>
                       </span>
                     </div>
                     <p className="text-xs font-medium text-emerald-950 leading-snug">
-                      Quando o garçom chegar ao seu guarda-sol, <strong>informe seu PIN de 4 dígitos verbalmente</strong> para validar a entrega completa deste pedido.
+                      Seu pedido está pronto. <strong>Informe o código de confirmação da entrega abaixo somente quando receber seu pedido.</strong>
                     </p>
                   </div>
                 )}
@@ -290,24 +261,40 @@ export const MobileClientOrdersTracker: React.FC<MobileClientOrdersTrackerProps>
                   </div>
                 </div>
 
-                {/* PIN único de Entrega de 4 dígitos do pedido para confirmação presencial */}
-                {group.deliveryPin && (
-                  <div className="p-3 rounded-xl bg-amber-50 border-2 border-amber-400 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="w-9 h-9 rounded-xl bg-amber-500 text-slate-950 flex items-center justify-center shrink-0">
+                {/* Código de confirmação da entrega: exibido somente quando o pedido está pronto para entrega */}
+                {isReady && group.deliveryPin ? (
+                  <div
+                    data-testid="order-delivery-pin-card"
+                    className="p-3.5 rounded-2xl bg-amber-50 border-2 border-amber-400 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <div className="w-9 h-9 rounded-xl bg-amber-500 text-slate-950 flex items-center justify-center shrink-0 mt-0.5">
                         <KeyRound className="w-4 h-4" />
                       </div>
                       <div className="min-w-0">
                         <span className="text-xs font-black text-amber-950 block leading-tight">
-                          PIN de Entrega do Pedido:
+                          Código de confirmação da entrega
                         </span>
-                        <span className="text-xs font-medium text-amber-950 leading-tight block">
-                          Informe verbalmente ao garçom no ato da entrega
+                        <span className="text-xs font-medium text-amber-950 leading-snug block mt-0.5">
+                          Informe este código ao atendente somente quando receber seu pedido.
                         </span>
                       </div>
                     </div>
-                    <span className="px-3 py-1.5 bg-amber-200 text-amber-950 font-mono tabular-nums font-black text-base tracking-widest rounded-xl border-2 border-amber-400 shrink-0">
+                    <span
+                      data-testid="order-delivery-pin-value"
+                      className="self-start sm:self-center px-4 py-2 bg-amber-200 text-amber-950 font-mono tabular-nums font-black text-xl tracking-[0.2em] rounded-xl border-2 border-amber-500 shrink-0"
+                    >
                       {group.deliveryPin}
+                    </span>
+                  </div>
+                ) : (
+                  <div
+                    data-testid="order-delivery-pin-pending-notice"
+                    className="flex items-center gap-2 text-xs font-medium text-slate-700 pt-0.5"
+                  >
+                    <KeyRound className="w-4 h-4 text-slate-600 shrink-0" />
+                    <span>
+                      O código de confirmação da entrega aparecerá aqui quando seu pedido estiver pronto para entrega.
                     </span>
                   </div>
                 )}
@@ -316,7 +303,7 @@ export const MobileClientOrdersTracker: React.FC<MobileClientOrdersTrackerProps>
                 <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700 pt-0.5">
                   <CheckCircle2 className="w-4 h-4 text-slate-700 shrink-0" />
                   <span>
-                    Após confirmar com o PIN de 4 dígitos, todos os itens deste pedido entram na aba Comanda.
+                    Após confirmar a entrega, todos os itens deste pedido entram na aba Comanda.
                   </span>
                 </div>
               </div>

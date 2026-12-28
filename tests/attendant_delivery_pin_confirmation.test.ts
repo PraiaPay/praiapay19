@@ -486,7 +486,8 @@ async function runAttendantDeliveryPinTests() {
     // --------------------------------------------------------------------------
     console.log('\n10. Verificando que a interface do cliente exibe instrução verbal sem exigir digitação...');
     const clientUiCode = fs.readFileSync(path.resolve('src/components/MobileClientOrdersTracker.tsx'), 'utf-8');
-    assert.match(clientUiCode, /Informe verbalmente ao garçom no ato da entrega/i);
+    assert.match(clientUiCode, /Informe este código ao atendente somente quando receber seu pedido\./i);
+    assert.doesNotMatch(clientUiCode, /orders-comanda-pin-card/);
     const kioskUiCode = fs.readFileSync(path.resolve('src/components/kiosk/KioskPedidosScreen.tsx'), 'utf-8');
     assert.match(kioskUiCode, /Confirmar Entrega/i);
     assert.match(kioskUiCode, /KioskDeliveryModal/);

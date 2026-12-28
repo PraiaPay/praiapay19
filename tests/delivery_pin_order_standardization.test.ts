@@ -116,8 +116,8 @@ async function runTests() {
   assert.ok(clientTrackerHtml.includes('Isca de Peixe'));
   assert.ok(clientTrackerHtml.includes('Suco de Laranja'));
   assert.ok(clientTrackerHtml.includes('R$ 60,00'));
-  const pinHeaderMatches = clientTrackerHtml.match(/PIN de Entrega do Pedido:/g) || [];
-  assert.equal(pinHeaderMatches.length, 1, 'Cliente deve ver exatamente 1 caixa de PIN para o pedido multi-item');
+  const pinHeaderMatches = clientTrackerHtml.match(/Código de confirmação da entrega/g) || [];
+  assert.equal(pinHeaderMatches.length, 1, 'Cliente deve ver exatamente 1 caixa de código de entrega para o pedido multi-item');
   const pinValueMatches = clientTrackerHtml.match(/8429/g) || [];
   assert.equal(pinValueMatches.length, 1, 'O PIN 8429 deve aparecer uma única vez por pedido');
 

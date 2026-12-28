@@ -486,7 +486,7 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
                 PIN da Comanda (GS #{activeUmbrella.umbrellaNumber})
               </span>
               <span className="text-xs font-medium text-sky-900 leading-tight block">
-                Gerado aleatoriamente pelo sistema (diferente do PIN de entrega de cada pedido)
+                Código de segurança exclusivo para identificação desta comanda
               </span>
             </div>
           </div>
@@ -586,8 +586,8 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
             <p className="text-sm font-bold text-slate-900">Nenhum produto entregue ainda</p>
             <p className="text-xs text-slate-700 font-medium max-w-xs mx-auto leading-snug">
               {inProgressOrders.length > 0
-                ? 'Seus pedidos em andamento estão na aba Pedidos e entrarão aqui somente após a entrega confirmada pelo PIN de 4 dígitos.'
-                : 'Os produtos aparecem na Comanda somente após a entrega ser confirmada pelo PIN de 4 dígitos.'}
+                ? 'Seus pedidos em andamento estão na aba Pedidos e entrarão aqui somente após a confirmação da entrega.'
+                : 'Os produtos aparecem na Comanda somente após a confirmação da entrega.'}
             </p>
           </div>
         ) : (

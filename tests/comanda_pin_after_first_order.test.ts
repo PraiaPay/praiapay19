@@ -274,22 +274,50 @@ async function runTests() {
       'GET /comandas/my-active deve manter o PIN disponível para o titular enquanto a comanda estiver ativa'
     );
 
-    // UI após primeiro pedido confirmado: exibe PIN da comanda E PIN de entrega independente
+    // UI após primeiro pedido confirmado: separação estrita entre PIN da comanda e código de entrega
     const kioskAfterOrderA: KioskProfile = {
       ...INITIAL_KIOSKS[0],
       id: kioskId,
       umbrellas: [myActiveAfterJson.activeComanda.umbrella],
       orders: [orderAJson.order],
     };
-    const trackerAfterHtml = renderToStaticMarkup(
+    const trackerWaitingHtml = renderToStaticMarkup(
       React.createElement(MobileClientOrdersTracker, {
         kiosk: kioskAfterOrderA,
         activeUmbrella: myActiveAfterJson.activeComanda.umbrella,
       })
     );
-    assert.ok(trackerAfterHtml.includes('data-testid="orders-comanda-pin-card"'));
-    assert.ok(trackerAfterHtml.includes(`>${actualComandaPinA}<`), 'Aba Pedidos deve exibir PIN da comanda');
-    assert.ok(trackerAfterHtml.includes(`>${orderAJson.order.deliveryPin}<`), 'Aba Pedidos deve exibir PIN de entrega do pedido');
+    assert.equal(
+      trackerWaitingHtml.includes('orders-comanda-pin-card'),
+      false,
+      'Aba Pedidos não deve exibir PIN da comanda'
+    );
+    assert.equal(
+      trackerWaitingHtml.includes(`>${actualComandaPinA}<`),
+      false,
+      'Aba Pedidos não deve exibir valor do PIN da comanda'
+    );
+    assert.equal(
+      trackerWaitingHtml.includes('order-delivery-pin-card'),
+      false,
+      'Código de entrega não deve aparecer enquanto o pedido estiver Aguardando Aceite'
+    );
+
+    const readyOrderA: OrderItemEntry = {
+      ...orderAJson.order,
+      status: 'Pronto para entrega',
+    };
+    const trackerReadyHtml = renderToStaticMarkup(
+      React.createElement(MobileClientOrdersTracker, {
+        kiosk: { ...kioskAfterOrderA, orders: [readyOrderA] },
+        activeUmbrella: myActiveAfterJson.activeComanda.umbrella,
+      })
+    );
+    assert.equal(trackerReadyHtml.includes('orders-comanda-pin-card'), false);
+    assert.ok(trackerReadyHtml.includes('data-testid="order-delivery-pin-card"'));
+    assert.ok(trackerReadyHtml.includes('Código de confirmação da entrega'));
+    assert.ok(trackerReadyHtml.includes('Informe este código ao atendente somente quando receber seu pedido.'));
+    assert.ok(trackerReadyHtml.includes(`>${orderAJson.order.deliveryPin}<`), 'Aba Pedidos deve exibir código de entrega quando pronto');
 
     const comandaAfterHtml = renderToStaticMarkup(
       React.createElement(MobileAccountSplitLimit, {
@@ -300,7 +328,12 @@ async function runTests() {
     );
     assert.ok(comandaAfterHtml.includes('data-testid="comanda-tab-pin-card"'));
     assert.ok(comandaAfterHtml.includes(`>${actualComandaPinA}<`), 'Aba Comanda deve exibir PIN da comanda');
-    console.log('  ✓ PIN aleatório exibido corretamente após 1º pedido confirmado (em Pedidos e Comanda)');
+    assert.equal(
+      comandaAfterHtml.includes('order-delivery-pin-card'),
+      false,
+      'Aba Comanda não deve exibir card de código de entrega'
+    );
+    console.log('  ✓ Separação contextual validada após 1º pedido confirmado (Comanda vs Pedidos)');
 
     // =========================================================================
     // 4. SEGUNDO CLIENTE + BATCH ORDER: ISOLAMENTO TOTAL E PIN INDEPENDENTE

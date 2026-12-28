@@ -1352,7 +1352,7 @@ export const MobileUmbrellaCheckIn: React.FC<MobileUmbrellaCheckInProps> = ({
                 >
                   <KeyRound className="w-4 h-4 text-amber-800 shrink-0 mt-0.5" />
                   <div className="min-w-0">
-                    <span className="text-xs font-bold text-amber-950 block">PIN de Acesso e Entrega:</span>
+                    <span className="text-xs font-bold text-amber-950 block">PIN da Comanda:</span>
                     <p className="text-xs font-medium text-amber-950 leading-snug mt-0.5">
                       Seu PIN de acesso é gerado aleatoriamente pelo sistema. Ele não corresponde aos quatro últimos números do seu celular. Utilize o PIN que foi gerado e informado pelo PraiaPay.
                     </p>
@@ -1487,7 +1487,7 @@ export const MobileUmbrellaCheckIn: React.FC<MobileUmbrellaCheckInProps> = ({
                   </div>
                   <p className="text-xs font-medium text-amber-950 leading-snug">
                     {displayableComandaPin
-                      ? 'Seu PIN de acesso é gerado aleatoriamente pelo sistema. Ele não corresponde aos quatro últimos números do seu celular. Utilize o PIN que foi gerado e informado pelo PraiaPay. Cada pedido possui ainda seu próprio PIN de entrega independente.'
+                      ? 'Seu PIN de acesso é gerado aleatoriamente pelo sistema. Ele não corresponde aos quatro últimos números do seu celular. Utilize o PIN que foi gerado e informado pelo PraiaPay. Ele identifica exclusivamente esta comanda.'
                       : 'Seu PIN de acesso é gerado aleatoriamente pelo sistema. Ele não corresponde aos quatro últimos números do seu celular. Utilize o PIN que foi gerado e informado pelo PraiaPay. Ele será exibido exclusivamente para você após a confirmação do primeiro pedido.'}
                   </p>
                 </div>
@@ -1554,9 +1554,9 @@ export const MobileUmbrellaCheckIn: React.FC<MobileUmbrellaCheckInProps> = ({
               </div>
 
               <div className="p-3 bg-slate-100 rounded-xl border border-slate-300">
-                <h4 className="font-bold text-sm text-slate-900 mb-1">2. Código de Segurança na Entrega (PIN)</h4>
+                <h4 className="font-bold text-sm text-slate-900 mb-1">2. PIN da Comanda e Código de Entrega</h4>
                 <p className="text-xs text-slate-800">
-                  Para sua segurança, seu PIN de acesso é gerado aleatoriamente pelo sistema e não corresponde aos quatro últimos números do seu celular. Utilize o PIN que foi gerado e informado pelo PraiaPay para confirmar a entrega dos pedidos no guarda-sol.
+                  O PIN da comanda é gerado aleatoriamente para identificar sua comanda e não corresponde aos quatro últimos números do seu celular. Já a confirmação de entrega de cada pedido utiliza um código separado, exibido na aba Pedidos somente quando o pedido estiver pronto para entrega.
                 </p>
               </div>
 

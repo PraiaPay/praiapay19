@@ -940,7 +940,7 @@ export const MobileDigitalMenuVoice: React.FC<MobileDigitalMenuVoiceProps> = ({
                       }`}
                     >
                       {isSelected ? <Check className="w-4 h-4 stroke-[2.5]" /> : <Plus className="w-4 h-4" />}
-                      <span>{isSelected ? '+ Adicionar mais' : 'Pedir'}</span>
+                      <span>{isSelected ? '+ Adicionar mais' : 'Adicionar'}</span>
                     </button>
                   </div>
                 </div>
@@ -1110,7 +1110,7 @@ export const MobileDigitalMenuVoice: React.FC<MobileDigitalMenuVoiceProps> = ({
           </div>
         ) : (
           <div className="p-3.5 bg-slate-50 rounded-2xl border-2 border-dashed border-slate-300 text-center text-slate-700 text-xs font-medium">
-            Nenhum produto selecionado. Toque em <strong>Pedir</strong> nos pratos acima para adicionar ao seu pedido.
+            Nenhum produto selecionado. Toque em <strong>+ Adicionar</strong> nos pratos acima para adicionar ao seu pedido.
           </div>
         )}
 

@@ -12891,11 +12891,15 @@ export class PostgresOperationsStorage implements IOperationsStorage {
       nowMs,
     });
 
-    const kioskRes = await this.pool.query('SELECT id, name FROM kiosks WHERE id = $1', [params.kioskId]);
+    const kioskRes = await this.pool.query(
+      'SELECT id, name, commission_percentage FROM kiosks WHERE id = $1',
+      [params.kioskId]
+    );
     if (kioskRes.rows.length === 0) {
       throw new Error('Quiosque não encontrado.');
     }
     const kioskName = String(kioskRes.rows[0].name || params.kioskId);
+    const kioskCommissionPercentage = kioskRes.rows[0].commission_percentage;
     const rates = await this.getKioskPaymentRates(params.kioskId);
 
     const selectSql = `
@@ -12926,6 +12930,7 @@ export class PostgresOperationsStorage implements IOperationsStorage {
     return buildFinancialReportFromRows({
       kioskId: params.kioskId,
       kioskName,
+      commissionPercentage: kioskCommissionPercentage,
       rates,
       periodPreset: range.preset,
       startDate: range.startDate,

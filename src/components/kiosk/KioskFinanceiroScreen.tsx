@@ -937,6 +937,42 @@ export const KioskFinanceiroScreen: React.FC<KioskFinanceiroScreenProps> = ({
                 </div>
               </div>
 
+              {/* Indicador separado: Comissão do PraiaPay (2% sobre produtos) */}
+              <div
+                data-testid="finance-kpi-praiapay-commission-card"
+                className="p-3.5 bg-indigo-50/70 rounded-2xl border border-indigo-300 shadow-2xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+              >
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-1.5">
+                    <Receipt className="w-4 h-4 text-indigo-700 shrink-0" />
+                    <span className="text-[11px] font-black uppercase tracking-wide text-indigo-950">
+                      Comissão do PraiaPay
+                    </span>
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-indigo-100 text-indigo-900">
+                      {Number(report.totals.platformCommissionPercentage || 2).toLocaleString('pt-BR', {
+                        minimumFractionDigits: 0,
+                        maximumFractionDigits: 2,
+                      })}% sobre produtos
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-indigo-900/90 font-semibold">
+                    Base de cálculo: <span className="font-mono font-bold">{formatBrl(report.totals.platformCommissionBaseSubtotal)}</span> em produtos · separada das taxas das operadoras e dos 10% opcionais de serviço
+                  </p>
+                </div>
+                <div className="flex sm:flex-col items-baseline sm:items-end gap-2 sm:gap-0.5 shrink-0">
+                  <span
+                    data-testid="finance-kpi-praiapay-commission"
+                    className="text-xl font-black font-mono text-indigo-950"
+                  >
+                    {formatBrl(report.totals.platformCommissionAmount)}
+                  </span>
+                  <div className="flex items-center gap-1 text-[10px] text-indigo-900 font-semibold">
+                    <ChangeBadge value={report.comparison.platformCommissionChangePercent} />
+                    <span>no período</span>
+                  </div>
+                </div>
+              </div>
+
               {/* KPIs secundários */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <div className="p-3 bg-white rounded-xl border border-slate-200">
@@ -1105,6 +1141,24 @@ export const KioskFinanceiroScreen: React.FC<KioskFinanceiroScreenProps> = ({
                     <td className="p-2 font-mono font-bold text-right text-emerald-800">{formatBrl(report.totals.estimatedNetRevenue)}</td>
                     <td className="p-2 font-mono text-right text-slate-600">{formatBrl(report.comparison.previousNetAmount)}</td>
                     <td className="p-2 text-right"><ChangeBadge value={report.comparison.netChangePercent} /></td>
+                  </tr>
+                  <tr data-testid="finance-report-praiapay-commission" className="bg-indigo-50/60">
+                    <td className="p-2 font-bold text-indigo-950">
+                      Comissão do PraiaPay (
+                      {Number(report.totals.platformCommissionPercentage || 2).toLocaleString('pt-BR', {
+                        minimumFractionDigits: 0,
+                        maximumFractionDigits: 2,
+                      })}% sobre produtos)
+                    </td>
+                    <td className="p-2 font-mono font-black text-right text-indigo-950">
+                      {formatBrl(report.totals.platformCommissionAmount)}
+                    </td>
+                    <td className="p-2 font-mono text-right text-slate-600">
+                      {formatBrl(report.comparison.previousPlatformCommissionAmount)}
+                    </td>
+                    <td className="p-2 text-right">
+                      <ChangeBadge value={report.comparison.platformCommissionChangePercent} />
+                    </td>
                   </tr>
                   <tr>
                     <td className="p-2 font-semibold text-slate-800">Qtd. de Transações</td>

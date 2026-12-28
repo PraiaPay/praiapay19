@@ -75,6 +75,18 @@ export function buildFinancialCsv(report: FinancialReportSummary): string {
   pushRow(['Faturamento Bruto Recebido', formatBrl(report.totals.grossRevenue)]);
   pushRow(['Total de Taxas Estimadas das Operadoras', formatBrl(report.totals.estimatedFees)]);
   pushRow(['Faturamento Liquido Estimado', formatBrl(report.totals.estimatedNetRevenue)]);
+  const commPctLabel = `${Number(report.totals.platformCommissionPercentage || 2).toLocaleString('pt-BR', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  })}%`;
+  pushRow([
+    `Comissao do PraiaPay (${commPctLabel} sobre produtos)`,
+    formatBrl(report.totals.platformCommissionAmount),
+  ]);
+  pushRow([
+    'Base da Comissao do PraiaPay (Subtotal de Produtos)',
+    formatBrl(report.totals.platformCommissionBaseSubtotal),
+  ]);
   pushRow(['Quantidade de Pagamentos Confirmados', report.totals.transactionsCount]);
   pushRow(['Ticket Medio', formatBrl(report.totals.averageTicket)]);
   pushRow(['Pagamentos Pendentes (Qtd / Valor)', `${report.totals.pendingCount} / ${formatBrl(report.totals.pendingAmount)}`]);
@@ -318,22 +330,48 @@ export function buildFinancialPdfBuffer(report: FinancialReportSummary): Buffer 
   });
   y -= 50;
 
-  const cardW2 = (contentWidth - 16) / 3;
+  const commPctLabelPdf = `${Number(report.totals.platformCommissionPercentage || 2).toLocaleString('pt-BR', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  })}%`;
+  const cardW2 = (contentWidth - 24) / 4;
   const kpisSub = [
-    { label: 'PAGAMENTOS CONFIRMADOS', value: String(report.totals.transactionsCount) },
-    { label: 'TICKET MÉDIO', value: formatBrl(report.totals.averageTicket) },
+    {
+      label: `COMISSÃO DO PRAIAPAY (${commPctLabelPdf})`,
+      value: formatBrl(report.totals.platformCommissionAmount),
+      sub: `Base produtos: ${formatBrl(report.totals.platformCommissionBaseSubtotal)}`,
+      rgb: [0.93, 0.95, 1.0] as [number, number, number],
+      stroke: [0.65, 0.72, 0.92] as [number, number, number],
+    },
+    {
+      label: 'PAGAMENTOS CONFIRMADOS',
+      value: String(report.totals.transactionsCount),
+      rgb: [0.97, 0.98, 0.99] as [number, number, number],
+      stroke: [0.85, 0.87, 0.90] as [number, number, number],
+    },
+    {
+      label: 'TICKET MÉDIO',
+      value: formatBrl(report.totals.averageTicket),
+      rgb: [0.97, 0.98, 0.99] as [number, number, number],
+      stroke: [0.85, 0.87, 0.90] as [number, number, number],
+    },
     {
       label: 'PEND. / CANC. / EST.',
       value: `${report.totals.pendingCount} / ${report.totals.cancelledCount} / ${report.totals.refundedCount}`,
+      rgb: [0.97, 0.98, 0.99] as [number, number, number],
+      stroke: [0.85, 0.87, 0.90] as [number, number, number],
     },
   ];
   kpisSub.forEach((kpi, idx) => {
     const x = marginX + idx * (cardW2 + 8);
-    drawRect(x, y - 34, cardW2, 34, [0.97, 0.98, 0.99], [0.85, 0.87, 0.90]);
-    drawText(kpi.label, x + 8, y - 12, 6.5, true, 0.35, 0.40, 0.47);
-    drawText(kpi.value, x + 8, y - 26, 10, true, 0.06, 0.09, 0.16);
+    drawRect(x, y - 38, cardW2, 38, kpi.rgb, kpi.stroke);
+    drawText(kpi.label, x + 7, y - 11, 5.8, true, 0.30, 0.35, 0.44);
+    drawText(kpi.value, x + 7, y - 25, 9.5, true, 0.06, 0.09, 0.16);
+    if (kpi.sub) {
+      drawText(kpi.sub, x + 7, y - 34, 5.8, false, 0.32, 0.38, 0.50);
+    }
   });
-  y -= 48;
+  y -= 50;
 
   // Tabela por modalidade
   drawText('RESUMO POR MODALIDADE DE PAGAMENTO', marginX, y, 9.5, true);
@@ -399,10 +437,10 @@ export function buildFinancialPdfBuffer(report: FinancialReportSummary): Buffer 
   );
   y -= 10;
   drawText(
-    `* Comissão PraiaPay (2% sobre subtotal de produtos) e taxa opcional de serviço (10%) permanecem independentes.`,
+    `* Comissão do PraiaPay (${commPctLabelPdf} sobre ${formatBrl(report.totals.platformCommissionBaseSubtotal)} em produtos = ${formatBrl(report.totals.platformCommissionAmount)}) e taxa opcional de serviço (10%) permanecem independentes.`,
     marginX,
     y,
-    7,
+    6.8,
     false,
     0.35,
     0.40,

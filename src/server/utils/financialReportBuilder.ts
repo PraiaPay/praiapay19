@@ -30,6 +30,7 @@ import {
   POS_PAYMENT_MODALITIES,
   PAYMENT_ENTRY_STATUSES,
   addCalendarDaysIso,
+  calculateCommission,
   calculatePercentChange,
   formatPosModalityLabel,
   fromCents,
@@ -37,6 +38,7 @@ import {
   isValidPaymentEntryStatus,
   isValidPosPaymentModality,
   resolveFinancialDateRange,
+  resolveKioskCommissionPercentage,
   toCents,
 } from './financialMath.js';
 
@@ -156,6 +158,7 @@ export function normalizeRawFinancialRow(row: RawFinancialPaymentRow): Financial
 export function buildFinancialReportFromRows(params: {
   kioskId: string;
   kioskName: string;
+  commissionPercentage?: number | string | null;
   rates: KioskPaymentModalityRates;
   periodPreset?: FinancialPeriodPreset | string | null;
   startDate?: string | null;
@@ -168,6 +171,7 @@ export function buildFinancialReportFromRows(params: {
   nowMs?: number;
   limit?: number;
 }): FinancialReportSummary {
+  const commissionPercentage = resolveKioskCommissionPercentage(params.commissionPercentage);
   const nowMs = params.nowMs ?? Date.now();
   const range = resolveFinancialDateRange({
     preset: params.periodPreset,
@@ -300,6 +304,9 @@ export function buildFinancialReportFromRows(params: {
     dayGuard += 1;
   }
 
+  const seenConfirmedReceiptIds = new Set<string>();
+  let commissionBaseSubtotalCents = 0;
+
   for (const tx of sourceForMetrics) {
     const sBucket = statusMap.get(tx.status)!;
     sBucket.count += 1;
@@ -314,6 +321,35 @@ export function buildFinancialReportFromRows(params: {
       grossCents += tx.grossAmountCents;
       feeCents += tx.feeAmountCents;
       netCents += tx.netAmountCents;
+
+      // Comissão do PraiaPay (2% exclusivamente sobre subtotal de produtos, sem gorjeta de 10% e sem duplicidade em pagamentos mistos)
+      const receiptSubtotalCents =
+        tx.receiptSubtotal !== undefined && Number.isFinite(tx.receiptSubtotal) && tx.receiptSubtotal > 0
+          ? toCents(tx.receiptSubtotal)
+          : 0;
+      if (receiptSubtotalCents > 0) {
+        if (!params.modalityFilter) {
+          if (!seenConfirmedReceiptIds.has(tx.receiptId)) {
+            seenConfirmedReceiptIds.add(tx.receiptId);
+            commissionBaseSubtotalCents += receiptSubtotalCents;
+          }
+        } else {
+          const receiptTotalCents =
+            tx.receiptTotalAmount !== undefined &&
+            Number.isFinite(tx.receiptTotalAmount) &&
+            tx.receiptTotalAmount > 0
+              ? toCents(tx.receiptTotalAmount)
+              : 0;
+          if (receiptTotalCents > 0) {
+            commissionBaseSubtotalCents += Math.round(
+              receiptSubtotalCents * (tx.grossAmountCents / receiptTotalCents)
+            );
+          } else if (!seenConfirmedReceiptIds.has(tx.receiptId)) {
+            seenConfirmedReceiptIds.add(tx.receiptId);
+            commissionBaseSubtotalCents += receiptSubtotalCents;
+          }
+        }
+      }
 
       mBucket.confirmedCount += 1;
       mBucket.grossCents += tx.grossAmountCents;
@@ -400,6 +436,8 @@ export function buildFinancialReportFromRows(params: {
   let prevGrossCents = 0;
   let prevFeeCents = 0;
   let prevNetCents = 0;
+  let prevCommissionBaseSubtotalCents = 0;
+  const prevSeenConfirmedReceiptIds = new Set<string>();
   for (const row of params.previousPeriodRows) {
     const normalized = normalizeRawFinancialRow(row);
     if (!normalized) continue;
@@ -411,7 +449,48 @@ export function buildFinancialReportFromRows(params: {
     prevGrossCents += normalized.grossAmountCents;
     prevFeeCents += normalized.feeAmountCents;
     prevNetCents += normalized.netAmountCents;
+
+    const prevReceiptSubtotalCents =
+      normalized.receiptSubtotal !== undefined &&
+      Number.isFinite(normalized.receiptSubtotal) &&
+      normalized.receiptSubtotal > 0
+        ? toCents(normalized.receiptSubtotal)
+        : 0;
+    if (prevReceiptSubtotalCents > 0) {
+      if (!params.modalityFilter) {
+        if (!prevSeenConfirmedReceiptIds.has(normalized.receiptId)) {
+          prevSeenConfirmedReceiptIds.add(normalized.receiptId);
+          prevCommissionBaseSubtotalCents += prevReceiptSubtotalCents;
+        }
+      } else {
+        const prevReceiptTotalCents =
+          normalized.receiptTotalAmount !== undefined &&
+          Number.isFinite(normalized.receiptTotalAmount) &&
+          normalized.receiptTotalAmount > 0
+            ? toCents(normalized.receiptTotalAmount)
+            : 0;
+        if (prevReceiptTotalCents > 0) {
+          prevCommissionBaseSubtotalCents += Math.round(
+            prevReceiptSubtotalCents * (normalized.grossAmountCents / prevReceiptTotalCents)
+          );
+        } else if (!prevSeenConfirmedReceiptIds.has(normalized.receiptId)) {
+          prevSeenConfirmedReceiptIds.add(normalized.receiptId);
+          prevCommissionBaseSubtotalCents += prevReceiptSubtotalCents;
+        }
+      }
+    }
   }
+
+  const platformCommissionBaseSubtotal = fromCents(commissionBaseSubtotalCents);
+  const platformCommissionAmount = calculateCommission(
+    platformCommissionBaseSubtotal,
+    commissionPercentage
+  );
+  const previousPlatformCommissionBaseSubtotal = fromCents(prevCommissionBaseSubtotalCents);
+  const previousPlatformCommissionAmount = calculateCommission(
+    previousPlatformCommissionBaseSubtotal,
+    commissionPercentage
+  );
 
   const averageTicketCents =
     confirmedCount > 0 ? Math.round(grossCents / confirmedCount) : 0;
@@ -426,10 +505,15 @@ export function buildFinancialReportFromRows(params: {
     previousNetAmount: fromCents(prevNetCents),
     previousTransactionsCount: prevConfirmedCount,
     previousAverageTicket: fromCents(prevAverageTicketCents),
+    previousPlatformCommissionAmount,
     grossChangePercent: calculatePercentChange(grossCents, prevGrossCents),
     netChangePercent: calculatePercentChange(netCents, prevNetCents),
     transactionsChangePercent: calculatePercentChange(confirmedCount, prevConfirmedCount),
     ticketChangePercent: calculatePercentChange(averageTicketCents, prevAverageTicketCents),
+    platformCommissionChangePercent: calculatePercentChange(
+      toCents(platformCommissionAmount),
+      toCents(previousPlatformCommissionAmount)
+    ),
   };
 
   const dailySeries: FinancialDailySeriesPoint[] = Array.from(dailyMap.entries())
@@ -467,6 +551,9 @@ export function buildFinancialReportFromRows(params: {
       estimatedNetRevenue: fromCents(netCents),
       transactionsCount: confirmedCount,
       averageTicket: fromCents(averageTicketCents),
+      platformCommissionPercentage: commissionPercentage,
+      platformCommissionBaseSubtotal,
+      platformCommissionAmount,
       pendingCount,
       pendingAmount: fromCents(pendingCents),
       cancelledCount,
@@ -474,7 +561,7 @@ export function buildFinancialReportFromRows(params: {
       refundedCount,
       refundedAmount: fromCents(refundedCents),
       platformCommissionNote:
-        'A comissão de 2% do PraiaPay incide exclusivamente sobre o subtotal dos produtos e permanece independente das taxas das operadoras.',
+        `A comissão de ${commissionPercentage.toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}% do PraiaPay incide exclusivamente sobre o subtotal dos produtos e permanece independente das taxas das operadoras.`,
       serviceFeeNote:
         'A taxa opcional de serviço de 10% paga pelo cliente permanece independente das taxas das operadoras e da comissão PraiaPay.',
     },

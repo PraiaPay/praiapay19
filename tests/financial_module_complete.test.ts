@@ -398,7 +398,13 @@ async function runTests() {
   assert.equal(dailySummary.daySalesSubtotal, 350);
   assert.equal(dailySummary.dayTipsCollected, 10);
   assert.equal(dailySummary.dayCommissionDue, 7);
-  console.log('  ✓ [18,19] Comissão PraiaPay (2% sobre subtotal) e serviço opcional (10%) preservados');
+  // Indicador Comissão do PraiaPay no relatório financeiro acompanha exatamente o cálculo oficial e permanece separado das taxas das operadoras
+  assert.equal(reportA.totals.platformCommissionPercentage, 2);
+  assert.equal(reportA.totals.platformCommissionBaseSubtotal, 350);
+  assert.equal(reportA.totals.platformCommissionAmount, 7);
+  assert.equal(reportA.totals.estimatedFees, 5.7);
+  assert.equal(reportA.totals.estimatedNetRevenue, 354.3);
+  console.log('  ✓ [18,19] Comissão PraiaPay (2% sobre subtotal) e serviço opcional (10%) preservados e exibidos no Financeiro');
 
   // [9,10] Filtros combináveis e período personalizado
   const cashOnlyReport = await sqlite.getKioskFinancialReport({
@@ -409,6 +415,8 @@ async function runTests() {
   assert.equal(cashOnlyReport.totals.transactionsCount, 2);
   assert.equal(cashOnlyReport.totals.grossRevenue, 160);
   assert.equal(cashOnlyReport.totals.estimatedFees, 0.75);
+  assert.equal(cashOnlyReport.totals.platformCommissionBaseSubtotal, 160);
+  assert.equal(cashOnlyReport.totals.platformCommissionAmount, 3.2);
 
   const todayIso = getBrazilIsoDate();
   const customRange = await sqlite.getKioskFinancialReport({
@@ -483,22 +491,30 @@ async function runTests() {
   assert.equal(reportAfterRefund.totals.grossRevenue, 250);
   assert.equal(reportAfterRefund.totals.refundedCount, 1);
   assert.equal(reportAfterRefund.totals.refundedAmount, 110);
-  console.log('  ✓ [13,14] Pendentes, cancelados e estornos (preservando histórico) validados');
+  // GS1 (subtotal R$ 100) estornado sai da base da comissão do PraiaPay: 350 -> 250 => R$ 5,00
+  assert.equal(reportAfterRefund.totals.platformCommissionBaseSubtotal, 250);
+  assert.equal(reportAfterRefund.totals.platformCommissionAmount, 5);
+  console.log('  ✓ [13,14] Pendentes, cancelados e estornos (preservando histórico e comissão) validados');
 
   // [12] Exportação CSV e PDF válidas
   const csv = buildFinancialCsv(reportAfterRefund);
   assert.ok(csv.startsWith('\uFEFF'));
   assert.ok(csv.includes('Quiosque A Sol'));
   assert.ok(csv.includes('Dinheiro'));
+  assert.ok(csv.includes('Comissao do PraiaPay (2% sobre produtos)'));
+  assert.ok(csv.includes('R$ 5,00'));
   assert.ok(csv.includes('TOTAL CONSOLIDADO'));
 
   const pdfBuf = buildFinancialPdfBuffer(reportAfterRefund);
   const pdfStr = pdfBuf.toString('latin1');
   assert.ok(pdfStr.startsWith('%PDF-1.4'));
+  assert.ok(pdfStr.includes('PRAIAPAY'));
+  assert.ok(pdfStr.includes('COMISS'));
+  assert.ok(pdfStr.includes('R$ 5,00'));
   assert.ok(pdfStr.includes('xref'));
   assert.ok(pdfStr.trim().endsWith('%%EOF'));
   assert.ok(pdfBuf.length > 1000);
-  console.log('  ✓ [12] Exportações CSV e PDF validadas (estruturas, filtros e totais)');
+  console.log('  ✓ [12] Exportações CSV e PDF validadas (estruturas, Comissão do PraiaPay, filtros e totais)');
 
   // --------------------------------------------------------------------------
   // BLOCO C: Segurança HTTP, permissões (proprietário vs operador) e isolamento
@@ -640,8 +656,26 @@ async function runTests() {
   // Pix R$ 20 @ 0.4% = R$ 0.08 | Dinheiro R$ 30 @ 0% = R$ 0.00
   assert.equal(pgReport.totals.estimatedFees, 0.08);
   assert.equal(pgReport.totals.estimatedNetRevenue, 49.92);
+  // Pagamento misto (2 lançamentos no mesmo recibo de R$ 50) -> comissão do PraiaPay contabilizada UMA vez: R$ 1,00 (sem duplicidade!)
+  assert.equal(pgReport.totals.platformCommissionPercentage, 2);
+  assert.equal(pgReport.totals.platformCommissionBaseSubtotal, 50);
+  assert.equal(pgReport.totals.platformCommissionAmount, 1);
+
+  // Filtro por modalidade em pagamento misto aloca proporcionalmente sem duplicar a comissão (0.60 + 0.40 = 1.00)
+  const pgCashReport = await pgStorage.getKioskFinancialReport({
+    kioskId: kioskA.id,
+    periodPreset: 'este_mes',
+    modality: 'dinheiro',
+  });
+  const pgPixReport = await pgStorage.getKioskFinancialReport({
+    kioskId: kioskA.id,
+    periodPreset: 'este_mes',
+    modality: 'pix',
+  });
+  assert.equal(pgCashReport.totals.platformCommissionAmount, 0.6);
+  assert.equal(pgPixReport.totals.platformCommissionAmount, 0.4);
   await pgHandle.cleanup();
-  console.log('  ✓ [PG] Migração 019 + PostgresOperationsStorage (misto Dinheiro + Pix) validados com sucesso');
+  console.log('  ✓ [PG] Migração 019 + PostgresOperationsStorage (misto Dinheiro + Pix + Comissão PraiaPay sem duplicidade) validados com sucesso');
 
   // --------------------------------------------------------------------------
   // BLOCO E: Renderização de UI (Dinheiro no fechamento + Financeiro em Configurações)

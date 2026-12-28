@@ -237,10 +237,12 @@ export interface FinancialPeriodComparison {
   previousNetAmount: number;
   previousTransactionsCount: number;
   previousAverageTicket: number;
+  previousPlatformCommissionAmount: number;
   grossChangePercent: number | null;
   netChangePercent: number | null;
   transactionsChangePercent: number | null;
   ticketChangePercent: number | null;
+  platformCommissionChangePercent: number | null;
 }
 
 export interface FinancialReportSummary {
@@ -261,6 +263,9 @@ export interface FinancialReportSummary {
     estimatedNetRevenue: number;
     transactionsCount: number;
     averageTicket: number;
+    platformCommissionPercentage: number;
+    platformCommissionBaseSubtotal: number;
+    platformCommissionAmount: number;
     pendingCount: number;
     pendingAmount: number;
     cancelledCount: number;

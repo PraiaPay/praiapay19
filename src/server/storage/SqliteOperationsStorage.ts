@@ -14835,8 +14835,8 @@ export class SqliteOperationsStorage implements IOperationsStorage {
     });
 
     const kioskRow = this.db
-      .prepare('SELECT id, name FROM kiosks WHERE id = ?')
-      .get(params.kioskId) as { id: string; name: string } | undefined;
+      .prepare('SELECT id, name, commission_percentage FROM kiosks WHERE id = ?')
+      .get(params.kioskId) as { id: string; name: string; commission_percentage?: number } | undefined;
     if (!kioskRow) {
       throw new Error('Quiosque não encontrado.');
     }
@@ -14872,6 +14872,7 @@ export class SqliteOperationsStorage implements IOperationsStorage {
     return buildFinancialReportFromRows({
       kioskId: params.kioskId,
       kioskName: String(kioskRow.name || params.kioskId),
+      commissionPercentage: kioskRow.commission_percentage,
       rates,
       periodPreset: range.preset,
       startDate: range.startDate,

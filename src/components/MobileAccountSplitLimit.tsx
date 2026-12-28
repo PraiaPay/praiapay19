@@ -24,6 +24,7 @@ import {
   Lock,
   LogOut,
   Loader2,
+  Heart,
 } from 'lucide-react';
 import { KioskProfile, UmbrellaSession, BillClosingRequest, ClosedComandaReceipt, ClosedReceiptItem } from '../data/kiosksData';
 import { operationsApiClient } from '../services/operationsApiClient';
@@ -70,6 +71,8 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
   const [cashPct, setCashPct] = useState<number>(25);
   const [isClosingModalOpen, setIsClosingModalOpen] = useState<boolean>(false);
   const [serviceFeeChoice, setServiceFeeChoice] = useState<'accept' | 'deny'>('accept');
+  const [isSkipServiceFeeConfirmOpen, setIsSkipServiceFeeConfirmOpen] = useState<boolean>(false);
+  const [hasConfirmedSkipServiceFee, setHasConfirmedSkipServiceFee] = useState<boolean>(false);
   const [isExtratoOpen, setIsExtratoOpen] = useState<boolean>(true);
   const [isModalExtratoOpen, setIsModalExtratoOpen] = useState<boolean>(false);
   const [isCanceling, setIsCanceling] = useState<boolean>(false);
@@ -103,6 +106,25 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
   const modalTotalAmount = addMoney(subtotal, modalTipAmount);
   const modalAmountPerPerson = divideMoney(modalTotalAmount, effectivePeopleCount);
 
+  const handleSelectSkipServiceFee = () => {
+    if (hasConfirmedSkipServiceFee) {
+      setServiceFeeChoice('deny');
+      return;
+    }
+    setIsSkipServiceFeeConfirmOpen(true);
+  };
+
+  const handleAcceptServiceFeeFromConfirm = () => {
+    setServiceFeeChoice('accept');
+    setIsSkipServiceFeeConfirmOpen(false);
+  };
+
+  const handleContinueWithoutServiceFee = () => {
+    setServiceFeeChoice('deny');
+    setHasConfirmedSkipServiceFee(true);
+    setIsSkipServiceFeeConfirmOpen(false);
+  };
+
   const handleOpenCloseModal = () => {
     if (paymentMethod === 'cash_attempt') return;
     if (!isAuthorizedDevice) return;
@@ -111,7 +133,10 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
       return;
     }
     setClosingRequestError(null);
-    setServiceFeeChoice('accept');
+    setIsSkipServiceFeeConfirmOpen(false);
+    if (!hasConfirmedSkipServiceFee) {
+      setServiceFeeChoice('accept');
+    }
     setIsClosingModalOpen(true);
   };
 
@@ -120,6 +145,10 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
     if (hasOpenOrders) {
       setClosingRequestError(openOrdersBlockMessage);
       setIsClosingModalOpen(false);
+      return;
+    }
+    if (serviceFeeChoice === 'deny' && !hasConfirmedSkipServiceFee) {
+      setIsSkipServiceFeeConfirmOpen(true);
       return;
     }
     setClosingRequestError(null);
@@ -163,6 +192,8 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
       }
 
       setCancelError(null);
+      setIsSkipServiceFeeConfirmOpen(false);
+      setHasConfirmedSkipServiceFee(false);
       setIsClosingModalOpen(false);
 
       if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
@@ -540,7 +571,7 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
           </div>
           <button
             type="button"
-            onClick={() => setServiceFeeChoice(serviceFeeChoice === 'accept' ? 'deny' : 'accept')}
+            onClick={() => (serviceFeeChoice === 'accept' ? handleSelectSkipServiceFee() : setServiceFeeChoice('accept'))}
             className={`min-h-[44px] px-3.5 py-2 rounded-xl font-bold text-xs transition-all active:scale-95 cursor-pointer flex items-center gap-1.5 border-2 ${
               serviceFeeChoice === 'accept'
                 ? 'bg-emerald-700 border-emerald-800 text-white shadow-2xs'
@@ -1200,7 +1231,7 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
                   {/* Option: Deny 10% */}
                   <button
                     type="button"
-                    onClick={() => setServiceFeeChoice('deny')}
+                    onClick={handleSelectSkipServiceFee}
                     className={`min-h-[56px] p-3.5 rounded-2xl border-2 text-left transition-all cursor-pointer ${
                       serviceFeeChoice === 'deny'
                         ? 'border-[#0284C7] bg-sky-50 ring-2 ring-[#0284C7]/25 shadow-xs'
@@ -1435,6 +1466,59 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
                 className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-slate-200 hover:bg-slate-300 disabled:bg-slate-200 disabled:text-slate-600 text-slate-900 font-bold text-sm cursor-pointer transition-colors"
               >
                 Voltar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Conscientização — Não pagar os 10% de taxa de serviço */}
+      {isSkipServiceFeeConfirmOpen && (
+        <div
+          className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-sm animate-fade-in"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="skip-service-fee-title"
+          data-testid="skip-service-fee-confirm-modal"
+        >
+          <div
+            className="w-full max-w-sm bg-white rounded-3xl shadow-2xl border-2 border-slate-300 overflow-hidden text-slate-900 flex flex-col p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-12 h-12 rounded-2xl bg-rose-50 border-2 border-rose-200 text-rose-600 flex items-center justify-center mx-auto">
+              <Heart className="w-6 h-6" />
+            </div>
+
+            <div className="text-center space-y-2">
+              <h3 id="skip-service-fee-title" className="text-base font-black text-slate-900">
+                Deseja continuar sem os 10%?
+              </h3>
+              <p
+                data-testid="skip-service-fee-message"
+                className="text-sm text-slate-700 font-medium leading-relaxed"
+              >
+                Os 10% de serviço valorizam o trabalho de nossa equipe e reconhecem a dedicação de quem cuida do seu atendimento. Sua contribuição faz a diferença! ❤️
+              </p>
+            </div>
+
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                data-testid="skip-service-fee-back-accept"
+                onClick={handleAcceptServiceFeeFromConfirm}
+                className="w-full min-h-[48px] py-3 px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 active:scale-[0.98] text-white font-black text-sm flex items-center justify-center gap-2 transition-all shadow-sm cursor-pointer"
+              >
+                <Heart className="w-4 h-4 shrink-0" />
+                <span>Voltar e pagar 10%</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="skip-service-fee-continue"
+                onClick={handleContinueWithoutServiceFee}
+                className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-slate-200 hover:bg-slate-300 active:scale-[0.98] text-slate-900 font-bold text-sm transition-colors cursor-pointer"
+              >
+                Continuar sem pagar
               </button>
             </div>
           </div>

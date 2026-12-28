@@ -146,6 +146,8 @@ export interface BillClosingRequest {
   attendantName?: string;
   attendantId?: string;
   acceptedAt?: string;
+  locked?: boolean;
+  lockedAt?: string;
   estimatedMinutes?: number;
   // Confronto com Maquininha do Quiosque
   posAmountReceived?: number;

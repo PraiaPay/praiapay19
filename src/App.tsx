@@ -1259,6 +1259,28 @@ export default function App() {
       setClosedReceipt(null);
     }
 
+    // Fechamento aceito/finalizado é definitivo: bloqueia qualquer tentativa local ou reenvio de alterar taxa/valores
+    const currentClosingStatus = activeUmbrella.billClosing?.status;
+    const isCurrentClosingLocked =
+      currentClosingStatus === 'aceito_em_deslocamento' ||
+      currentClosingStatus === 'cobrado_concluido' ||
+      currentClosingStatus === 'encerrado_sem_consumo';
+    if (isCurrentClosingLocked && updatedSession.billClosing?.status === 'solicitado') {
+      const lockedMsg =
+        currentClosingStatus === 'aceito_em_deslocamento'
+          ? 'O fechamento já foi aceito pelo quiosque e está bloqueado definitivamente. Não é possível alterar a taxa de serviço, reabrir a conta ou modificar os valores.'
+          : 'Esta comanda já foi encerrada definitivamente e não pode ser alterada ou reaberta.';
+      setGlobalAlert({
+        id: String(Date.now()),
+        title: 'Fechamento Definitivo',
+        message: lockedMsg,
+        type: 'alert',
+        umbrellaNumber: updatedSession.umbrellaNumber,
+        sourceApp: 'cliente',
+      });
+      return { success: false, errorMessage: lockedMsg };
+    }
+
     // Solicitação oficial de encerramento: aguarda validação transacional do backend antes de confirmar
     if (
       updatedSession.billClosing?.status === 'solicitado' &&

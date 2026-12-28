@@ -68,18 +68,18 @@ async function run() {
 
   // 2. "Voltar e pagar 10%" inclui a taxa corretamente
   assert.ok(
-    source.includes("const handleAcceptServiceFeeFromConfirm = () => {\n    setServiceFeeChoice('accept');\n    setIsSkipServiceFeeConfirmOpen(false);\n  };"),
+    source.includes("const handleAcceptServiceFeeFromConfirm = () => {\n    if (isClosingActiveOrLocked) return;\n    setServiceFeeChoice('accept');\n    setIsSkipServiceFeeConfirmOpen(false);\n  };"),
     '"Voltar e pagar 10%" deve restaurar serviceFeeChoice = accept e fechar o modal'
   );
   console.log('  ✓ [2] Opção "Voltar e pagar 10%" mantém a taxa de 10% corretamente');
 
   // 3. "Continuar sem pagar" fecha sem taxa e não reexibe durante o mesmo fechamento
   assert.ok(
-    source.includes("if (hasConfirmedSkipServiceFee) {\n      setServiceFeeChoice('deny');\n      return;\n    }"),
+    source.includes("if (isClosingActiveOrLocked) return;\n    if (hasConfirmedSkipServiceFee) {\n      setServiceFeeChoice('deny');\n      return;\n    }"),
     'Não deve exibir novamente após o cliente confirmar no mesmo fechamento'
   );
   assert.ok(
-    source.includes("const handleContinueWithoutServiceFee = () => {\n    setServiceFeeChoice('deny');\n    setHasConfirmedSkipServiceFee(true);\n    setIsSkipServiceFeeConfirmOpen(false);\n  };"),
+    source.includes("const handleContinueWithoutServiceFee = () => {\n    if (isClosingActiveOrLocked) return;\n    setServiceFeeChoice('deny');\n    setHasConfirmedSkipServiceFee(true);\n    setIsSkipServiceFeeConfirmOpen(false);\n  };"),
     '"Continuar sem pagar" deve definir deny, marcar confirmação e fechar o modal'
   );
   assert.ok(

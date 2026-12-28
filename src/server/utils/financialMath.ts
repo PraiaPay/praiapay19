@@ -619,6 +619,34 @@ export class OpenOrdersExistError extends Error {
   }
 }
 
+export const CLOSING_LOCKED_STATUS_SET = new Set<string>([
+  'aceito_em_deslocamento',
+  'cobrado_concluido',
+  'encerrado_sem_consumo',
+]);
+
+export function isBillClosingLockedStatus(status?: string | null): boolean {
+  if (!status) return false;
+  return CLOSING_LOCKED_STATUS_SET.has(String(status).trim());
+}
+
+export class ClosingLockedError extends Error {
+  public readonly statusCode = 409;
+  public readonly errorCode = 'CLOSING_LOCKED';
+  public readonly closingStatus: string;
+
+  constructor(closingStatus: string, message?: string) {
+    const normalized = String(closingStatus || '').trim();
+    const defaultMsg =
+      normalized === 'aceito_em_deslocamento'
+        ? 'O fechamento já foi aceito pelo quiosque e está bloqueado definitivamente. Não é possível alterar a taxa de serviço, reabrir a conta ou modificar os valores.'
+        : 'Esta comanda já foi encerrada definitivamente e não pode ser alterada ou reaberta.';
+    super(message || defaultMsg);
+    this.name = 'ClosingLockedError';
+    this.closingStatus = normalized;
+  }
+}
+
 /**
  * Resolve o percentual de comissão configurado para o quiosque.
  * - Honra percentuais válidos cadastrados em `kiosks.commission_percentage` (0 a 100).

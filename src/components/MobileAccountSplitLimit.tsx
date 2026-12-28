@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Users,
   AlertTriangle,
@@ -35,6 +35,7 @@ import {
   divideMoney,
   formatOpenOrdersClosingErrorMessage,
   formatPosPaymentBreakdown,
+  isBillClosingLockedStatus,
 } from '../server/utils/financialMath';
 import {
   getClientDeliveredOrders,
@@ -84,10 +85,42 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
   const [closingRequestError, setClosingRequestError] = useState<string | null>(null);
 
   const isComandaOpen = activeUmbrella.status !== 'Livre';
+  const closingRecord = activeUmbrella.billClosing;
+  const isClosingLocked = isBillClosingLockedStatus(closingRecord?.status);
+  const isClosingActiveOrLocked = Boolean(closingRecord);
+
   const isAuthorizedDevice = Boolean(
     isComandaOpen &&
       (!activeUmbrella.registeredDeviceId || activeUmbrella.registeredDeviceId === currentDeviceId)
   );
+
+  // Bloqueio imediato na interface: ao solicitar/aceitar/encerrar, fecha qualquer modal aberto
+  // e sincroniza a decisão oficial da taxa vinda do servidor (inclusive em refresh/back/bfcache)
+  useEffect(() => {
+    if (isClosingActiveOrLocked && closingRecord) {
+      setIsClosingModalOpen(false);
+      setIsSkipServiceFeeConfirmOpen(false);
+      setIsZeroClosingConfirmOpen(false);
+      setServiceFeeChoice(closingRecord.tipIncluded ? 'accept' : 'deny');
+    }
+  }, [isClosingActiveOrLocked, closingRecord?.status, closingRecord?.tipIncluded]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const enforceLockedModalsClosed = () => {
+      if (isClosingActiveOrLocked) {
+        setIsClosingModalOpen(false);
+        setIsSkipServiceFeeConfirmOpen(false);
+        setIsZeroClosingConfirmOpen(false);
+      }
+    };
+    window.addEventListener('popstate', enforceLockedModalsClosed);
+    window.addEventListener('pageshow', enforceLockedModalsClosed);
+    return () => {
+      window.removeEventListener('popstate', enforceLockedModalsClosed);
+      window.removeEventListener('pageshow', enforceLockedModalsClosed);
+    };
+  }, [isClosingActiveOrLocked]);
 
   const deliveredOrders = getClientDeliveredOrders(kiosk.orders, activeUmbrella);
   const inProgressOrders = getClientInProgressOrders(kiosk.orders, activeUmbrella);
@@ -100,13 +133,20 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
     deliveredOrders.map((item) => ({ unitPrice: item.unitPrice, quantity: item.quantity }))
   );
 
-  // Modal calculation based on user choices inside the closing modal (Requirement 3 & 1)
+  // Modal calculation based on user choices inside the closing modal (before closing is requested/locked)
   const effectivePeopleCount = shouldSplitBill ? Math.max(2, splitPeopleCount) : 1;
   const modalTipAmount = calculateServiceFee(subtotal, serviceFeeChoice === 'accept');
   const modalTotalAmount = addMoney(subtotal, modalTipAmount);
   const modalAmountPerPerson = divideMoney(modalTotalAmount, effectivePeopleCount);
 
+  // Valores exibidos no card principal: uma vez solicitado/aceito/encerrado, SEMPRE reflete o snapshot oficial do servidor
+  const displaySubtotal = closingRecord ? closingRecord.subtotal : subtotal;
+  const displayTipIncluded = closingRecord ? Boolean(closingRecord.tipIncluded) : serviceFeeChoice === 'accept';
+  const displayTipAmount = closingRecord ? closingRecord.tipAmount : modalTipAmount;
+  const displayTotalAmount = closingRecord ? closingRecord.totalAmount : modalTotalAmount;
+
   const handleSelectSkipServiceFee = () => {
+    if (isClosingActiveOrLocked) return;
     if (hasConfirmedSkipServiceFee) {
       setServiceFeeChoice('deny');
       return;
@@ -115,11 +155,13 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
   };
 
   const handleAcceptServiceFeeFromConfirm = () => {
+    if (isClosingActiveOrLocked) return;
     setServiceFeeChoice('accept');
     setIsSkipServiceFeeConfirmOpen(false);
   };
 
   const handleContinueWithoutServiceFee = () => {
+    if (isClosingActiveOrLocked) return;
     setServiceFeeChoice('deny');
     setHasConfirmedSkipServiceFee(true);
     setIsSkipServiceFeeConfirmOpen(false);
@@ -128,6 +170,10 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
   const handleOpenCloseModal = () => {
     if (paymentMethod === 'cash_attempt') return;
     if (!isAuthorizedDevice) return;
+    if (isClosingActiveOrLocked) {
+      setIsClosingModalOpen(false);
+      return;
+    }
     if (hasOpenOrders) {
       setClosingRequestError(openOrdersBlockMessage);
       return;
@@ -142,6 +188,11 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
 
   const handleConfirmCloseBill = async () => {
     if (paymentMethod === 'cash_attempt' || isSubmittingClosingRequest) return;
+    if (isClosingActiveOrLocked) {
+      setIsClosingModalOpen(false);
+      setIsSkipServiceFeeConfirmOpen(false);
+      return;
+    }
     if (hasOpenOrders) {
       setClosingRequestError(openOrdersBlockMessage);
       setIsClosingModalOpen(false);
@@ -209,7 +260,7 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
   };
 
   const handleCancelClosing = async () => {
-    if (isCanceling || cancelInFlightRef.current) return;
+    if (isClosingLocked || isCanceling || cancelInFlightRef.current) return;
     cancelInFlightRef.current = true;
     setIsCanceling(true);
     setCancelError(null);
@@ -541,12 +592,12 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
               </span>
             </div>
             <div className="text-3xl sm:text-4xl font-black font-mono tabular-nums text-slate-950 tracking-tight">
-              R$ {modalTotalAmount.toFixed(2).replace('.', ',')}
+              R$ {displayTotalAmount.toFixed(2).replace('.', ',')}
             </div>
             <p className="text-xs text-slate-700 font-semibold">
-              Subtotal: R$ {subtotal.toFixed(2).replace('.', ',')}
-              {serviceFeeChoice === 'accept' && (
-                <span> · Taxa 10%: +R$ {modalTipAmount.toFixed(2).replace('.', ',')}</span>
+              Subtotal: R$ {displaySubtotal.toFixed(2).replace('.', ',')}
+              {displayTipIncluded && (
+                <span> · Taxa 10%: +R$ {displayTipAmount.toFixed(2).replace('.', ',')}</span>
               )}
             </p>
           </div>
@@ -563,30 +614,49 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
           </div>
         </div>
 
-        {/* Alternância Rápida da Taxa de Serviço 10% (Garçom) */}
+        {/* Alternância Rápida da Taxa de Serviço 10% (Garçom) — BLOQUEADA após fechamento solicitado/aceito/encerrado */}
         <div className="pt-3 border-t-2 border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-1.5">
             <Percent className="w-4 h-4 text-sky-700 shrink-0" />
             <span className="font-bold text-slate-800">Taxa de serviço 10% (Garçom):</span>
           </div>
-          <button
-            type="button"
-            onClick={() => (serviceFeeChoice === 'accept' ? handleSelectSkipServiceFee() : setServiceFeeChoice('accept'))}
-            className={`min-h-[44px] px-3.5 py-2 rounded-xl font-bold text-xs transition-all active:scale-95 cursor-pointer flex items-center gap-1.5 border-2 ${
-              serviceFeeChoice === 'accept'
-                ? 'bg-emerald-700 border-emerald-800 text-white shadow-2xs'
-                : 'bg-slate-100 border-slate-300 text-slate-800 hover:bg-slate-200'
-            }`}
-          >
-            {serviceFeeChoice === 'accept' ? (
-              <>
-                <Check className="w-4 h-4" />
-                <span>Inclusa (R$ {calculateServiceFee(subtotal, true).toFixed(2).replace('.', ',')})</span>
-              </>
-            ) : (
-              <span>Não incluir</span>
-            )}
-          </button>
+          {isClosingActiveOrLocked ? (
+            <div
+              data-testid="service-fee-locked-badge"
+              className={`min-h-[40px] px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 border-2 ${
+                displayTipIncluded
+                  ? 'bg-emerald-50 border-emerald-400 text-emerald-950'
+                  : 'bg-slate-100 border-slate-300 text-slate-800'
+              }`}
+            >
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {displayTipIncluded
+                  ? `Inclusa (R$ ${displayTipAmount.toFixed(2).replace('.', ',')}) · Confirmada`
+                  : 'Não incluída · Confirmada'}
+              </span>
+            </div>
+          ) : (
+            <button
+              type="button"
+              data-testid="service-fee-quick-toggle"
+              onClick={() => (serviceFeeChoice === 'accept' ? handleSelectSkipServiceFee() : setServiceFeeChoice('accept'))}
+              className={`min-h-[44px] px-3.5 py-2 rounded-xl font-bold text-xs transition-all active:scale-95 cursor-pointer flex items-center gap-1.5 border-2 ${
+                serviceFeeChoice === 'accept'
+                  ? 'bg-emerald-700 border-emerald-800 text-white shadow-2xs'
+                  : 'bg-slate-100 border-slate-300 text-slate-800 hover:bg-slate-200'
+              }`}
+            >
+              {serviceFeeChoice === 'accept' ? (
+                <>
+                  <Check className="w-4 h-4" />
+                  <span>Inclusa (R$ {calculateServiceFee(subtotal, true).toFixed(2).replace('.', ',')})</span>
+                </>
+              ) : (
+                <span>Não incluir</span>
+              )}
+            </button>
+          )}
         </div>
       </div>
 
@@ -653,20 +723,20 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
             <div className="pt-3 space-y-1.5 font-semibold text-xs">
               <div className="flex items-center justify-between text-slate-800">
                 <span>Subtotal dos itens:</span>
-                <span className="font-mono tabular-nums">R$ {subtotal.toFixed(2).replace('.', ',')}</span>
+                <span className="font-mono tabular-nums">R$ {displaySubtotal.toFixed(2).replace('.', ',')}</span>
               </div>
               <div className="flex items-center justify-between text-slate-800">
                 <span>Taxa de serviço (10%):</span>
-                <span className={`font-mono tabular-nums ${serviceFeeChoice === 'accept' ? 'text-emerald-800 font-bold' : 'text-slate-700'}`}>
-                  {serviceFeeChoice === 'accept'
-                    ? `+ R$ ${modalTipAmount.toFixed(2).replace('.', ',')}`
+                <span className={`font-mono tabular-nums ${displayTipIncluded ? 'text-emerald-800 font-bold' : 'text-slate-700'}`}>
+                  {displayTipIncluded
+                    ? `+ R$ ${displayTipAmount.toFixed(2).replace('.', ',')}`
                     : 'Não inclusa (R$ 0,00)'}
                 </span>
               </div>
               <div className="pt-2 border-t-2 border-slate-200 flex items-center justify-between font-bold text-sm text-slate-950">
                 <span>Total Consumido:</span>
                 <span className="font-mono tabular-nums text-base text-sky-800">
-                  R$ {modalTotalAmount.toFixed(2).replace('.', ',')}
+                  R$ {displayTotalAmount.toFixed(2).replace('.', ',')}
                 </span>
               </div>
             </div>
@@ -1047,8 +1117,8 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
         )}
       </div>
 
-      {/* 10% Service Fee Option & Bill Checkout Modal */}
-      {isClosingModalOpen && (
+      {/* 10% Service Fee Option & Bill Checkout Modal — nunca renderiza após fechamento solicitado/aceito/encerrado */}
+      {isClosingModalOpen && !isClosingActiveOrLocked && (
         <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-sm animate-fade-in">
           <div
             className="w-full max-w-sm bg-white rounded-3xl shadow-2xl border-2 border-slate-300 overflow-hidden text-slate-900 flex flex-col"
@@ -1415,7 +1485,7 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
       )}
 
       {/* Modal de Confirmação — Encerramento Sem Consumo */}
-      {isZeroClosingConfirmOpen && (
+      {isZeroClosingConfirmOpen && !isClosingActiveOrLocked && (
         <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-sm animate-fade-in">
           <div
             className="w-full max-w-sm bg-white rounded-3xl shadow-2xl border-2 border-slate-300 overflow-hidden text-slate-900 flex flex-col p-5 space-y-4"
@@ -1473,7 +1543,7 @@ export const MobileAccountSplitLimit: React.FC<MobileAccountSplitLimitProps> = (
       )}
 
       {/* Modal de Conscientização — Não pagar os 10% de taxa de serviço */}
-      {isSkipServiceFeeConfirmOpen && (
+      {isSkipServiceFeeConfirmOpen && !isClosingActiveOrLocked && (
         <div
           className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-sm animate-fade-in"
           role="dialog"

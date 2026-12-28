@@ -43,6 +43,7 @@ import {
 import {
   OPEN_ORDERS_BLOCKING_BASE_MESSAGE,
   OpenOrdersExistError,
+  ClosingLockedError,
   POS_INVALID_PAYMENT_ENTRIES_ERROR_MESSAGE,
   POS_OVERPAYMENT_ERROR_MESSAGE,
   POS_UNDERPAYMENT_ERROR_MESSAGE,
@@ -3641,6 +3642,13 @@ operationsRouter.post('/comandas/request-closing', async (req: Request, res: Res
         errorMessage: sanitizeErrorMessage(err, OPEN_ORDERS_BLOCKING_BASE_MESSAGE),
       });
     }
+    if (err instanceof ClosingLockedError || err?.name === 'ClosingLockedError' || err?.errorCode === 'CLOSING_LOCKED') {
+      return res.status(409).json({
+        success: false,
+        errorCode: 'CLOSING_LOCKED',
+        errorMessage: sanitizeErrorMessage(err, 'O fechamento já foi aceito pelo quiosque e não pode ser alterado ou reaberto.'),
+      });
+    }
     return res.status(400).json({ success: false, errorMessage: sanitizeErrorMessage(err, 'Erro ao solicitar encerramento.') });
   }
 });
@@ -3720,6 +3728,13 @@ operationsRouter.post('/comandas/request-zero-consumption-closing', async (req: 
       umbrella: sanitizeUmbrellaForHttp(updatedUmbrella, { includeDeviceId: Boolean(isAuthorizedClient && !isAuthorizedOperator) }),
     });
   } catch (err: any) {
+    if (err instanceof ClosingLockedError || err?.name === 'ClosingLockedError' || err?.errorCode === 'CLOSING_LOCKED') {
+      return res.status(409).json({
+        success: false,
+        errorCode: 'CLOSING_LOCKED',
+        errorMessage: sanitizeErrorMessage(err, 'O fechamento já foi aceito pelo quiosque e não pode ser alterado ou reaberto.'),
+      });
+    }
     return res.status(400).json({ success: false, errorMessage: sanitizeErrorMessage(err, 'Erro ao solicitar encerramento sem consumo.') });
   }
 });
@@ -3851,6 +3866,13 @@ operationsRouter.post('/comandas/accept-closing', requireOperatorAuth, async (re
         errorMessage: sanitizeErrorMessage(err, OPEN_ORDERS_BLOCKING_BASE_MESSAGE),
       });
     }
+    if (err instanceof ClosingLockedError || err?.name === 'ClosingLockedError' || err?.errorCode === 'CLOSING_LOCKED') {
+      return res.status(409).json({
+        success: false,
+        errorCode: 'CLOSING_LOCKED',
+        errorMessage: sanitizeErrorMessage(err, 'Esta comanda já foi encerrada definitivamente.'),
+      });
+    }
     return res.status(400).json({ success: false, errorMessage: sanitizeErrorMessage(err, 'Erro ao aceitar fechamento.') });
   }
 });
@@ -3937,6 +3959,13 @@ operationsRouter.post('/comandas/cancel-closing', async (req: Request, res: Resp
       umbrella: sanitizeUmbrellaForHttp(updatedUmbrella, { includeDeviceId: Boolean(isAuthorizedClient && !isAuthorizedOperator) }),
     });
   } catch (err: any) {
+    if (err instanceof ClosingLockedError || err?.name === 'ClosingLockedError' || err?.errorCode === 'CLOSING_LOCKED') {
+      return res.status(409).json({
+        success: false,
+        errorCode: 'CLOSING_LOCKED',
+        errorMessage: sanitizeErrorMessage(err, 'Esta comanda já foi encerrada definitivamente e não pode ser reaberta.'),
+      });
+    }
     const msg = sanitizeErrorMessage(err, 'Erro ao cancelar fechamento.');
     const statusCode = msg.includes('após o aceite do quiosque') ? 403 : 400;
     return res.status(statusCode).json({ success: false, errorMessage: msg });

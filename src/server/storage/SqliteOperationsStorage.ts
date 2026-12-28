@@ -162,6 +162,8 @@ import {
   isBillableOrderStatus,
   isOpenOrderStatus,
   OpenOrdersExistError,
+  ClosingLockedError,
+  isBillClosingLockedStatus,
   resolveKioskCommissionPercentage,
   calculateMonthlyBillingEligibleAt,
   resolveBiweeklyCycleStatus,
@@ -5348,6 +5350,18 @@ export class SqliteOperationsStorage implements IOperationsStorage {
         throw new Error('Não há comanda aberta para este guarda-sol.');
       }
 
+      if (umbrellaRow.bill_closing) {
+        let existingClosing: any = null;
+        try {
+          existingClosing = JSON.parse(umbrellaRow.bill_closing);
+        } catch {
+          throw new ClosingLockedError('aceito_em_deslocamento', 'Estado de fechamento inválido ou bloqueado. Solicite apoio ao atendente.');
+        }
+        if (existingClosing && isBillClosingLockedStatus(existingClosing.status)) {
+          throw new ClosingLockedError(existingClosing.status);
+        }
+      }
+
       this.assertNoOpenOrdersForComanda(kioskId, umbrellaNumber, umbrellaRow.active_sale_id);
 
       // Calcula subtotal oficial a partir dos pedidos entregues e em preparo da comanda ativa (exclui negados e encerrados)
@@ -5422,8 +5436,16 @@ export class SqliteOperationsStorage implements IOperationsStorage {
         throw new Error('Erro ao processar estado de fechamento da comanda.');
       }
 
-      if (billClosingObj.status === 'cobrado_concluido') {
-        throw new Error('Esta comanda já foi encerrada e cobrada.');
+      if (
+        billClosingObj.status === 'cobrado_concluido' ||
+        billClosingObj.status === 'encerrado_sem_consumo'
+      ) {
+        throw new ClosingLockedError(billClosingObj.status, 'Esta comanda já foi encerrada e cobrada.');
+      }
+
+      // Aceitação é atômica e definitiva: se já foi aceita, preserva exatamente a decisão e o snapshot financeiro bloqueados
+      if (billClosingObj.status === 'aceito_em_deslocamento') {
+        return this.mapRowToUmbrella(umbrellaRow);
       }
 
       this.assertNoOpenOrdersForComanda(kioskId, umbrellaNumber, umbrellaRow.active_sale_id);
@@ -5438,12 +5460,15 @@ export class SqliteOperationsStorage implements IOperationsStorage {
         }
       }
 
+      const acceptedAtStr = billClosingObj.acceptedAt || getBrazilTimeStr();
       const updatedBillClosing = {
         ...billClosingObj,
         status: 'aceito_em_deslocamento',
+        locked: true,
+        lockedAt: billClosingObj.lockedAt || acceptedAtStr,
         attendantId,
         attendantName: resolvedName || 'Atendente',
-        acceptedAt: billClosingObj.acceptedAt || getBrazilTimeStr(),
+        acceptedAt: acceptedAtStr,
         estimatedMinutes: billClosingObj.estimatedMinutes || 2,
       };
 
@@ -5454,6 +5479,23 @@ export class SqliteOperationsStorage implements IOperationsStorage {
         WHERE kiosk_id = ? AND umbrella_number = ?
       `);
       updateStmt.run(JSON.stringify(updatedBillClosing), now, kioskId, umbrellaNumber);
+
+      void this.recordAuditLog({
+        kioskId,
+        attendantId: attendantId || null,
+        action: 'accept_bill_closing_locked',
+        performedById: attendantId || 'operador',
+        performedByRole: 'operador',
+        details: JSON.stringify({
+          umbrellaNumber,
+          subtotal: updatedBillClosing.subtotal,
+          tipIncluded: Boolean(updatedBillClosing.tipIncluded),
+          tipAmount: updatedBillClosing.tipAmount,
+          totalAmount: updatedBillClosing.totalAmount,
+          peopleCount: updatedBillClosing.peopleCount,
+          lockedAt: updatedBillClosing.lockedAt,
+        }),
+      });
 
       const updatedRow = umbrellaStmt.get(kioskId, umbrellaNumber) as any;
       return this.mapRowToUmbrella(updatedRow);
@@ -5484,8 +5526,14 @@ export class SqliteOperationsStorage implements IOperationsStorage {
         billClosingObj = {};
       }
 
-      if (billClosingObj.status === 'cobrado_concluido') {
-        throw new Error('Não é possível cancelar um fechamento que já foi pago e concluído.');
+      if (
+        billClosingObj.status === 'cobrado_concluido' ||
+        billClosingObj.status === 'encerrado_sem_consumo'
+      ) {
+        throw new ClosingLockedError(
+          billClosingObj.status,
+          'Não é possível cancelar um fechamento que já foi pago e concluído.'
+        );
       }
 
       if (billClosingObj.status === 'aceito_em_deslocamento' && params.canceledByClient !== false) {
@@ -6384,14 +6432,22 @@ export class SqliteOperationsStorage implements IOperationsStorage {
         throw new Error('Não é possível encerrar sem consumo: existem pedidos ou consumo registrados nesta comanda. Solicite o fechamento normal da conta.');
       }
 
-      // Se já houver solicitação de fechamento aceita com atendente em deslocamento
+      // Se já houver solicitação de fechamento aceita/encerrada, bloqueia definitivamente (fora do catch para nunca engolir o erro)
       if (umbrellaRow.bill_closing) {
+        let existing: any = null;
         try {
-          const existing = JSON.parse(umbrellaRow.bill_closing);
-          if (existing.status === 'aceito_em_deslocamento') {
-            throw new Error('Não é possível solicitar encerramento sem consumo: há um fechamento com atendente a caminho.');
-          }
-        } catch {}
+          existing = JSON.parse(umbrellaRow.bill_closing);
+        } catch {
+          throw new ClosingLockedError('aceito_em_deslocamento', 'Estado de fechamento inválido ou bloqueado. Solicite apoio ao atendente.');
+        }
+        if (existing && isBillClosingLockedStatus(existing.status)) {
+          throw new ClosingLockedError(
+            existing.status,
+            existing.status === 'aceito_em_deslocamento'
+              ? 'Não é possível solicitar encerramento sem consumo: há um fechamento aceito com atendente a caminho.'
+              : 'Esta comanda já foi encerrada definitivamente e não pode ser alterada ou reaberta.'
+          );
+        }
       }
 
       const billClosing: BillClosingRequest = {

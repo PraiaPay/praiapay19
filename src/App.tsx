@@ -1352,18 +1352,39 @@ export default function App() {
           })
         );
 
-        setGlobalAlert({
-          id: String(Date.now()),
-          title: `Guarda-Sol #${updatedSession.umbrellaNumber} solicitou Fechamento da Conta!`,
-          message: `Total: R$ ${updatedSession.billClosing.totalAmount.toFixed(2).replace('.', ',')} (${
-            updatedSession.billClosing.tipIncluded ? '10% de serviço aceito' : 'sem taxa'
-          }). Despache um atendente com a maquininha do quiosque.`,
-          type: 'alert',
-          umbrellaNumber: updatedSession.umbrellaNumber,
-          sourceApp: 'cliente',
-          actionTargetApp: 'quiosque',
-          actionLabel: 'Ver no appPraiaPay_Quiosque',
-        });
+        const confirmedTotal =
+          confirmedUmbrella.billClosing?.totalAmount ?? updatedSession.billClosing.totalAmount;
+        const confirmedTipIncluded =
+          confirmedUmbrella.billClosing?.tipIncluded ?? updatedSession.billClosing.tipIncluded;
+
+        if (appMode === 'cliente') {
+          setGlobalAlert({
+            id: String(Date.now()),
+            title: 'Solicitação de Fechamento Enviada!',
+            message: `Total: R$ ${confirmedTotal.toFixed(2).replace('.', ',')} (${
+              confirmedTipIncluded ? 'com 10% de serviço' : 'sem taxa de serviço'
+            }). Aguarde um atendente vir até o seu guarda-sol com a maquininha.`,
+            type: 'success',
+            umbrellaNumber: updatedSession.umbrellaNumber,
+            sourceApp: 'cliente',
+            actionTargetApp: 'cliente',
+            actionTab: 'account',
+            actionLabel: 'Ver Resumo na Comanda',
+          });
+        } else {
+          setGlobalAlert({
+            id: String(Date.now()),
+            title: `Guarda-Sol #${updatedSession.umbrellaNumber} solicitou Fechamento da Conta!`,
+            message: `Total: R$ ${confirmedTotal.toFixed(2).replace('.', ',')} (${
+              confirmedTipIncluded ? '10% de serviço aceito' : 'sem taxa'
+            }). Despache um atendente com a maquininha do quiosque.`,
+            type: 'alert',
+            umbrellaNumber: updatedSession.umbrellaNumber,
+            sourceApp: 'cliente',
+            actionTargetApp: 'quiosque',
+            actionLabel: 'Ver no appPraiaPay_Quiosque',
+          });
+        }
 
         if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
           try {
@@ -1763,15 +1784,28 @@ export default function App() {
         setLatestNewOrder(confirmedOrder);
       }
 
-      setGlobalAlert({
-        id: String(Date.now()),
-        title: 'Novo Pedido Confirmado pelo Servidor!',
-        message: `${confirmedOrder.name} (x${confirmedOrder.quantity}) para ${confirmedOrder.orderedBy}. Em preparo na cozinha.`,
-        type: 'info',
-        sourceApp: 'cliente',
-        actionTargetApp: 'quiosque',
-        actionLabel: 'Ver no Quiosque',
-      });
+      if (appMode === 'cliente') {
+        setGlobalAlert({
+          id: String(Date.now()),
+          title: 'Pedido Enviado!',
+          message: `${confirmedOrder.name} (x${confirmedOrder.quantity}) enviado para preparo. Acompanhe o status na aba Pedidos.`,
+          type: 'success',
+          sourceApp: 'cliente',
+          actionTargetApp: 'cliente',
+          actionTab: 'orders',
+          actionLabel: 'Acompanhar Pedido',
+        });
+      } else {
+        setGlobalAlert({
+          id: String(Date.now()),
+          title: 'Novo Pedido Confirmado pelo Servidor!',
+          message: `${confirmedOrder.name} (x${confirmedOrder.quantity}) para ${confirmedOrder.orderedBy}. Em preparo na cozinha.`,
+          type: 'info',
+          sourceApp: 'cliente',
+          actionTargetApp: 'quiosque',
+          actionLabel: 'Ver no Quiosque',
+        });
+      }
       return true;
     } catch {
       setGlobalAlert({
@@ -1887,15 +1921,28 @@ export default function App() {
       }
 
       const totalQty = confirmedOrders.reduce((sum, o) => sum + o.quantity, 0);
-      setGlobalAlert({
-        id: String(Date.now()),
-        title: 'Novo Pedido Confirmado pelo Servidor!',
-        message: `${confirmedOrders.length} ${confirmedOrders.length === 1 ? 'produto' : 'produtos'} (${totalQty} un.) para Guarda-Sol #${activeUmbrella.umbrellaNumber}. PIN único do pedido gerado.`,
-        type: 'info',
-        sourceApp: 'cliente',
-        actionTargetApp: 'quiosque',
-        actionLabel: 'Ver no Quiosque',
-      });
+      if (appMode === 'cliente') {
+        setGlobalAlert({
+          id: String(Date.now()),
+          title: 'Pedido Enviado!',
+          message: `${confirmedOrders.length} ${confirmedOrders.length === 1 ? 'produto' : 'produtos'} (${totalQty} un.) enviado(s) para preparo. Acompanhe o status na aba Pedidos.`,
+          type: 'success',
+          sourceApp: 'cliente',
+          actionTargetApp: 'cliente',
+          actionTab: 'orders',
+          actionLabel: 'Acompanhar Pedido',
+        });
+      } else {
+        setGlobalAlert({
+          id: String(Date.now()),
+          title: 'Novo Pedido Confirmado pelo Servidor!',
+          message: `${confirmedOrders.length} ${confirmedOrders.length === 1 ? 'produto' : 'produtos'} (${totalQty} un.) para Guarda-Sol #${activeUmbrella.umbrellaNumber}. PIN único do pedido gerado.`,
+          type: 'info',
+          sourceApp: 'cliente',
+          actionTargetApp: 'quiosque',
+          actionLabel: 'Ver no Quiosque',
+        });
+      }
       return true;
     } catch {
       setGlobalAlert({
@@ -3043,9 +3090,17 @@ export default function App() {
           : 'bg-[#070B14] p-0 sm:py-4'
       }`}
     >
-      {/* Floating Real-Time Cross-App Alert Toast */}
-      {globalAlert && (
-        <div className="w-full max-w-lg mx-auto px-4 mb-3 z-40 animate-fade-in">
+      {/* Floating Real-Time Alert Toast — isolamento estrito: nunca exibe ações do App Quiosque para o Cliente */}
+      {globalAlert &&
+        !(
+          appMode === 'cliente' &&
+          (globalAlert.actionTargetApp === 'quiosque' ||
+            (globalAlert.sourceApp === 'quiosque' && globalAlert.actionTargetApp !== 'cliente'))
+        ) && (
+        <div
+          data-testid="global-alert-toast"
+          className="w-full max-w-lg mx-auto px-4 mb-3 z-40 animate-fade-in"
+        >
           <div className="p-3 rounded-2xl bg-slate-900 text-white shadow-2xl border border-slate-700 flex items-start gap-3">
             <div
               className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
@@ -3081,15 +3136,21 @@ export default function App() {
               <p className="text-[11px] text-slate-300 mt-0.5 leading-snug">
                 {globalAlert.message}
               </p>
-              {globalAlert.actionTargetApp && (
+              {globalAlert.actionTargetApp &&
+                !(appMode === 'cliente' && globalAlert.actionTargetApp === 'quiosque') && (
                 <div className="mt-2 flex items-center gap-2">
                   <button
                     type="button"
+                    data-testid="global-alert-action-btn"
                     onClick={() => {
-                      if (globalAlert.actionTargetApp && appMode !== 'split') {
+                      if (appMode === 'cliente' && globalAlert.actionTargetApp === 'quiosque') {
+                        setGlobalAlert(null);
+                        return;
+                      }
+                      if (globalAlert.actionTargetApp && appMode !== 'split' && appMode !== 'cliente') {
                         handleSelectAppMode(globalAlert.actionTargetApp);
                       }
-                      if (globalAlert.id?.startsWith('attendant_call_')) {
+                      if (appMode !== 'cliente' && globalAlert.id?.startsWith('attendant_call_')) {
                         setKioskInitialScreen('atendimento');
                       }
                       if (globalAlert.actionTab) {
@@ -3097,7 +3158,11 @@ export default function App() {
                       }
                       setGlobalAlert(null);
                     }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-[10px] font-bold transition-colors"
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-slate-950 text-[10px] font-bold transition-colors ${
+                      globalAlert.type === 'success'
+                        ? 'bg-emerald-400 hover:bg-emerald-300'
+                        : 'bg-sky-500 hover:bg-sky-400'
+                    }`}
                   >
                     <span>{globalAlert.actionLabel || 'Ver no App'}</span>
                     <ArrowRight className="w-3 h-3" />

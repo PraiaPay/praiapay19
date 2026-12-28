@@ -90,7 +90,7 @@ export function divideMoney(totalAmount: number, divisorsCount: number): number 
   return fromCents(perPersonCents);
 }
 
-export const POS_PAYMENT_MODALITIES = ['credito', 'debito', 'pix'] as const;
+export const POS_PAYMENT_MODALITIES = ['credito', 'debito', 'pix', 'dinheiro'] as const;
 export type PosPaymentModality = (typeof POS_PAYMENT_MODALITIES)[number];
 
 export interface PosPaymentEntryInput {
@@ -105,13 +105,13 @@ export interface NormalizedPosPaymentEntry {
 }
 
 export const POS_UNDERPAYMENT_ERROR_MESSAGE =
-  'Pagamento inferior ao valor da conta. Regularize a diferença na maquininha para concluir o fechamento.';
+  'Pagamento inferior ao valor da conta. Regularize a diferença para concluir o fechamento.';
 
 export const POS_OVERPAYMENT_ERROR_MESSAGE =
-  'Pagamento superior ao valor da conta. Informe exatamente o total devido na maquininha para concluir o fechamento.';
+  'Pagamento superior ao valor da conta. Informe exatamente o total devido para concluir o fechamento.';
 
 export const POS_INVALID_PAYMENT_ENTRIES_ERROR_MESSAGE =
-  'Informe ao menos uma modalidade válida da maquininha (Crédito, Débito ou Pix) com valor positivo e até 2 casas decimais.';
+  'Informe ao menos uma modalidade válida de pagamento (Crédito, Débito, Pix ou Dinheiro) com valor positivo e até 2 casas decimais.';
 
 export class PosUnderpaymentError extends Error {
   constructor(message: string = POS_UNDERPAYMENT_ERROR_MESSAGE) {
@@ -139,7 +139,7 @@ export class PosPaymentValidationError extends Error {
 export function isValidPosPaymentModality(value: unknown): value is PosPaymentModality {
   return (
     typeof value === 'string' &&
-    (value === 'credito' || value === 'debito' || value === 'pix')
+    (value === 'credito' || value === 'debito' || value === 'pix' || value === 'dinheiro')
   );
 }
 
@@ -241,8 +241,10 @@ export function formatPosModalityLabel(modalityOrMethod: string | null | undefin
       return 'Débito';
     case 'pix':
       return 'Pix';
+    case 'dinheiro':
+      return 'Dinheiro';
     case 'misto':
-      return 'Misto (Maquininha)';
+      return 'Pagamento Misto';
     case 'sem_consumo':
       return 'Sem consumo';
     case 'card_100':
@@ -252,7 +254,7 @@ export function formatPosModalityLabel(modalityOrMethod: string | null | undefin
     case 'cash_attempt':
       return 'Registro legado (cash_attempt)';
     default:
-      return val ? `Maquininha (${val})` : 'Maquininha (Registro legado)';
+      return val ? `Registro legado (${val})` : 'Registro legado (desconhecido)';
   }
 }
 
@@ -1119,6 +1121,261 @@ export function escapeCsvCell(value: unknown): string {
   }
   return str;
 }
+
+// ============================================================================
+// MÓDULO FINANCEIRO — TAXAS POR MODALIDADE, STATUS E PERÍODOS
+// ============================================================================
+
+export const PAYMENT_ENTRY_STATUSES = [
+  'confirmado',
+  'pendente',
+  'cancelado',
+  'estornado',
+] as const;
+export type PaymentEntryStatusType = (typeof PAYMENT_ENTRY_STATUSES)[number];
+
+export function isValidPaymentEntryStatus(value: unknown): value is PaymentEntryStatusType {
+  return (
+    typeof value === 'string' &&
+    (value === 'confirmado' ||
+      value === 'pendente' ||
+      value === 'cancelado' ||
+      value === 'estornado')
+  );
+}
+
+export function formatPaymentStatusLabel(status: string | null | undefined): string {
+  switch (String(status || '').trim()) {
+    case 'confirmado':
+      return 'Confirmado';
+    case 'pendente':
+      return 'Pendente';
+    case 'cancelado':
+      return 'Cancelado';
+    case 'estornado':
+      return 'Estornado';
+    default:
+      return 'Desconhecido';
+  }
+}
+
+export const DEFAULT_PAYMENT_MODALITY_RATES: Record<PosPaymentModality, number> = {
+  credito: 0,
+  debito: 0,
+  pix: 0,
+  dinheiro: 0,
+};
+
+/**
+ * Valida uma taxa percentual de modalidade de pagamento (0 a 100%, até 2 casas decimais).
+ */
+export function validatePaymentFeePercentage(raw: unknown): {
+  valid: boolean;
+  value: number | null;
+  error?: string;
+} {
+  if (raw === null || raw === undefined || raw === '') {
+    return { valid: false, value: null, error: 'Informe um percentual válido entre 0% e 100%.' };
+  }
+  const normalized =
+    typeof raw === 'string' ? raw.trim().replace(',', '.') : raw;
+  const parsed = typeof normalized === 'number' ? normalized : Number(normalized);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
+    return { valid: false, value: null, error: 'A taxa deve estar entre 0% e 100%.' };
+  }
+  const scaled = parsed * 100;
+  const rounded = Math.round(scaled);
+  if (Math.abs(scaled - rounded) > 1e-6) {
+    return { valid: false, value: null, error: 'Informe no máximo 2 casas decimais para a taxa.' };
+  }
+  return { valid: true, value: rounded / 100 };
+}
+
+/**
+ * Calcula taxa estimada da operadora e valor líquido estimado usando aritmética inteira de centavos.
+ * Fórmula oficial:
+ *   taxa = roundHalfUp(valorBrutoCentavos * (percentual / 100))
+ *   liquido = max(0, valorBrutoCentavos - taxa)
+ */
+export function calculatePaymentModalityFee(
+  grossAmountCents: number,
+  feePercentage: number
+): {
+  feePercentage: number;
+  feeCents: number;
+  feeAmount: number;
+  netCents: number;
+  netAmount: number;
+} {
+  const safeGrossCents = Math.max(0, Math.round(Number(grossAmountCents) || 0));
+  const safePct = Number.isFinite(feePercentage)
+    ? Math.max(0, Math.min(100, Math.round(feePercentage * 100) / 100))
+    : 0;
+  const feeCents = Math.min(safeGrossCents, Math.round(safeGrossCents * (safePct / 100)));
+  const netCents = Math.max(0, safeGrossCents - feeCents);
+  return {
+    feePercentage: safePct,
+    feeCents,
+    feeAmount: fromCents(feeCents),
+    netCents,
+    netAmount: fromCents(netCents),
+  };
+}
+
+/**
+ * Retorna a data ISO atual no fuso horário de Brasília (America/Sao_Paulo, UTC-03:00).
+ */
+export function getBrazilIsoDate(nowMs: number = Date.now()): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date(nowMs));
+    const y = parts.find((p) => p.type === 'year')?.value;
+    const m = parts.find((p) => p.type === 'month')?.value;
+    const d = parts.find((p) => p.type === 'day')?.value;
+    if (y && m && d) return `${y}-${m}-${d}`;
+  } catch {
+    // fallback abaixo
+  }
+  const shifted = new Date(nowMs - 3 * 60 * 60 * 1000);
+  return shifted.toISOString().slice(0, 10);
+}
+
+export function isValidIsoDateString(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (!match) return false;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return d <= lastDay;
+}
+
+export interface ResolvedFinancialPeriod {
+  preset:
+    | 'hoje'
+    | 'ontem'
+    | 'ultimos_7_dias'
+    | 'ultimos_30_dias'
+    | 'este_mes'
+    | 'mes_anterior'
+    | 'personalizado';
+  startDate: string;
+  endDate: string;
+  startMs: number;
+  endMs: number;
+  previousStartDate: string;
+  previousEndDate: string;
+  previousStartMs: number;
+  previousEndMs: number;
+}
+
+export function resolveFinancialDateRange(params: {
+  preset?: string | null;
+  startDate?: string | null;
+  endDate?: string | null;
+  nowMs?: number;
+}): ResolvedFinancialPeriod {
+  const today = getBrazilIsoDate(params.nowMs ?? Date.now());
+  const rawPreset = String(params.preset || 'este_mes').trim();
+
+  let preset: ResolvedFinancialPeriod['preset'] = 'este_mes';
+  let startDate = today;
+  let endDate = today;
+
+  if (rawPreset === 'hoje') {
+    preset = 'hoje';
+    startDate = today;
+    endDate = today;
+  } else if (rawPreset === 'ontem') {
+    preset = 'ontem';
+    const yesterday = addCalendarDaysIso(today, -1);
+    startDate = yesterday;
+    endDate = yesterday;
+  } else if (rawPreset === 'ultimos_7_dias') {
+    preset = 'ultimos_7_dias';
+    startDate = addCalendarDaysIso(today, -6);
+    endDate = today;
+  } else if (rawPreset === 'ultimos_30_dias') {
+    preset = 'ultimos_30_dias';
+    startDate = addCalendarDaysIso(today, -29);
+    endDate = today;
+  } else if (rawPreset === 'mes_anterior') {
+    preset = 'mes_anterior';
+    const prevMonth = resolvePreviousClosedMonthlyCycle(today);
+    startDate = prevMonth.periodStartDate;
+    endDate = prevMonth.periodEndDate;
+  } else if (rawPreset === 'personalizado') {
+    if (!isValidIsoDateString(params.startDate) || !isValidIsoDateString(params.endDate)) {
+      throw new Error('Informe data inicial e data final válidas (YYYY-MM-DD) para o período personalizado.');
+    }
+    const s = params.startDate.trim();
+    const e = params.endDate.trim();
+    if (s > e) {
+      throw new Error('A data inicial não pode ser maior que a data final.');
+    }
+    preset = 'personalizado';
+    startDate = s;
+    endDate = e;
+  } else {
+    preset = 'este_mes';
+    const curMonth = resolveCalendarMonthlyCycle(today);
+    startDate = curMonth.periodStartDate;
+    endDate = curMonth.periodEndDate;
+  }
+
+  let previousStartDate: string;
+  let previousEndDate: string;
+  if (preset === 'este_mes') {
+    const prev = resolvePreviousClosedMonthlyCycle(today);
+    previousStartDate = prev.periodStartDate;
+    previousEndDate = prev.periodEndDate;
+  } else if (preset === 'mes_anterior') {
+    const prev = resolvePreviousClosedMonthlyCycle(startDate);
+    previousStartDate = prev.periodStartDate;
+    previousEndDate = prev.periodEndDate;
+  } else {
+    const spanDays = Math.max(1, calculateCalendarDaysBetweenIso(startDate, endDate) + 1);
+    previousEndDate = addCalendarDaysIso(startDate, -1);
+    previousStartDate = addCalendarDaysIso(previousEndDate, -(spanDays - 1));
+  }
+
+  return {
+    preset,
+    startDate,
+    endDate,
+    startMs: Date.parse(`${startDate}T00:00:00.000-03:00`),
+    endMs: Date.parse(`${endDate}T23:59:59.999-03:00`),
+    previousStartDate,
+    previousEndDate,
+    previousStartMs: Date.parse(`${previousStartDate}T00:00:00.000-03:00`),
+    previousEndMs: Date.parse(`${previousEndDate}T23:59:59.999-03:00`),
+  };
+}
+
+export function calculatePercentChange(current: number, previous: number): number | null {
+  if (!Number.isFinite(previous) || previous <= 0) {
+    return current > 0 ? 100 : 0;
+  }
+  const change = ((current - previous) / previous) * 100;
+  return Math.round(change * 10) / 10;
+}
+
+export const ALLOWED_PAYMENT_STATUS_TRANSITIONS: Record<
+  PaymentEntryStatusType,
+  PaymentEntryStatusType[]
+> = {
+  pendente: ['confirmado', 'cancelado'],
+  confirmado: ['estornado'],
+  cancelado: [],
+  estornado: [],
+};
+
 
 
 

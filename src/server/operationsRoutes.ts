@@ -50,7 +50,19 @@ import {
   PosPaymentValidationError,
   PosUnderpaymentError,
   toCents,
+  isValidPosPaymentModality,
+  isValidPaymentEntryStatus,
+  validatePaymentFeePercentage,
 } from './utils/financialMath.js';
+import {
+  buildFinancialCsv,
+  buildFinancialPdfBuffer,
+} from './utils/financialReportExporter.js';
+import type {
+  FinancialPeriodPreset,
+  PaymentEntryStatus,
+  PosPaymentModality,
+} from '../data/kiosksData.js';
 import { respondIfCustomerRestricted } from './customerRestrictionGuard.js';
 import { hashIdentifier, isValidCpfDigits, normalizeCpfDigits } from '../utils/customerIdentifier.js';
 
@@ -5858,3 +5870,369 @@ operationsRouter.post(
     }
   }
 );
+
+// ============================================================================
+// MÓDULO FINANCEIRO COMPLETO — TAXAS, RELATÓRIOS, HISTÓRICO E EXPORTAÇÕES
+// Exclusivo ao proprietário autenticado do respectivo quiosque (isolamento estrito).
+// ============================================================================
+
+function parseFinancialFilterQuery(query: Request['query']): {
+  periodPreset: FinancialPeriodPreset;
+  startDate: string | null;
+  endDate: string | null;
+  modality: PosPaymentModality | null;
+  status: PaymentEntryStatus | null;
+  search: string | null;
+  limit: number;
+} {
+  const allowedPresets = new Set([
+    'hoje',
+    'ontem',
+    'ultimos_7_dias',
+    'ultimos_30_dias',
+    'este_mes',
+    'mes_anterior',
+    'personalizado',
+  ]);
+  const rawPreset = typeof query.periodPreset === 'string' ? query.periodPreset.trim() : 'este_mes';
+  const periodPreset = (
+    allowedPresets.has(rawPreset) ? rawPreset : 'este_mes'
+  ) as FinancialPeriodPreset;
+
+  const startDate = typeof query.startDate === 'string' && query.startDate.trim() ? query.startDate.trim() : null;
+  const endDate = typeof query.endDate === 'string' && query.endDate.trim() ? query.endDate.trim() : null;
+
+  let modality: PosPaymentModality | null = null;
+  if (typeof query.modality === 'string' && query.modality.trim() && query.modality.trim() !== 'todas') {
+    const m = query.modality.trim();
+    if (!isValidPosPaymentModality(m)) {
+      throw new Error('Modalidade de pagamento inválida para filtro.');
+    }
+    modality = m;
+  }
+
+  let status: PaymentEntryStatus | null = null;
+  if (typeof query.status === 'string' && query.status.trim() && query.status.trim() !== 'todos') {
+    const s = query.status.trim();
+    if (!isValidPaymentEntryStatus(s)) {
+      throw new Error('Status de pagamento inválido para filtro.');
+    }
+    status = s;
+  }
+
+  const search =
+    typeof query.search === 'string' && query.search.trim()
+      ? query.search.trim().slice(0, 80)
+      : null;
+
+  const rawLimit = Number(query.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(2000, Math.floor(rawLimit)) : 500;
+
+  return { periodPreset, startDate, endDate, modality, status, search, limit };
+}
+
+/**
+ * GET /api/kiosks/:kioskId/finance/rates
+ */
+operationsRouter.get(
+  '/kiosks/:kioskId/finance/rates',
+  requireOperatorAuth,
+  requireKioskOwnerAuth,
+  async (req: Request, res: Response) => {
+    try {
+      const authSession = (req as any).operatorSession as OperatorSessionPayload;
+      const kioskId = authSession.kioskId;
+      if (!operationsStorage.getKioskPaymentRates) {
+        return res.status(501).json({ success: false, errorMessage: 'Módulo de taxas indisponível.' });
+      }
+      const [rates, history] = await Promise.all([
+        operationsStorage.getKioskPaymentRates(kioskId),
+        operationsStorage.getKioskPaymentRateHistory
+          ? operationsStorage.getKioskPaymentRateHistory(kioskId, 50)
+          : Promise.resolve([]),
+      ]);
+      return res.status(200).json({ success: true, kioskId, rates, history });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        errorMessage: sanitizeErrorMessage(err, 'Erro ao consultar taxas de pagamento.'),
+      });
+    }
+  }
+);
+
+/**
+ * PUT /api/kiosks/:kioskId/finance/rates
+ */
+operationsRouter.put(
+  '/kiosks/:kioskId/finance/rates',
+  requireOperatorAuth,
+  requireKioskOwnerAuth,
+  async (req: Request, res: Response) => {
+    try {
+      const authSession = (req as any).operatorSession as OperatorSessionPayload;
+      const kioskId = authSession.kioskId;
+      if (!operationsStorage.updateKioskPaymentRates) {
+        return res.status(501).json({ success: false, errorMessage: 'Módulo de taxas indisponível.' });
+      }
+
+      const body = req.body || {};
+      const parsed: Record<PosPaymentModality, number> = {
+        credito: 0,
+        debito: 0,
+        pix: 0,
+        dinheiro: 0,
+      };
+      for (const mod of ['credito', 'debito', 'pix', 'dinheiro'] as const) {
+        const check = validatePaymentFeePercentage(body[mod]);
+        if (!check.valid || check.value === null) {
+          return res.status(400).json({
+            success: false,
+            errorMessage: `Taxa inválida para ${mod}: ${check.error}`,
+          });
+        }
+        parsed[mod] = check.value;
+      }
+
+      const result = await operationsStorage.updateKioskPaymentRates({
+        kioskId,
+        rates: parsed,
+        updatedByOperatorId: authSession.operatorId,
+        updatedByName: authSession.name || 'Proprietário',
+        deviceId: authSession.deviceId,
+        clientIp: getClientIp(req),
+      });
+
+      return res.status(200).json({
+        success: true,
+        kioskId,
+        rates: result.rates,
+        history: result.history,
+      });
+    } catch (err: any) {
+      const msg = sanitizeErrorMessage(err, 'Erro ao salvar taxas de pagamento.');
+      const code = msg.includes('inválid') || msg.includes('Taxa') ? 400 : 500;
+      return res.status(code).json({ success: false, errorMessage: msg });
+    }
+  }
+);
+
+/**
+ * GET /api/kiosks/:kioskId/finance/summary
+ */
+operationsRouter.get(
+  '/kiosks/:kioskId/finance/summary',
+  requireOperatorAuth,
+  requireKioskOwnerAuth,
+  async (req: Request, res: Response) => {
+    try {
+      const authSession = (req as any).operatorSession as OperatorSessionPayload;
+      const kioskId = authSession.kioskId;
+      if (!operationsStorage.getKioskFinancialReport) {
+        return res.status(501).json({ success: false, errorMessage: 'Relatório financeiro indisponível.' });
+      }
+      const filters = parseFinancialFilterQuery(req.query);
+      const report = await operationsStorage.getKioskFinancialReport({
+        kioskId,
+        ...filters,
+      });
+      return res.status(200).json({ success: true, report });
+    } catch (err: any) {
+      const msg = sanitizeErrorMessage(err, 'Erro ao gerar relatório financeiro.');
+      const isBadRequest =
+        msg.includes('inválid') ||
+        msg.includes('data inicial') ||
+        msg.includes('período personalizado') ||
+        msg.includes('Modalidade') ||
+        msg.includes('Status');
+      return res.status(isBadRequest ? 400 : 500).json({ success: false, errorMessage: msg });
+    }
+  }
+);
+
+/**
+ * GET /api/kiosks/:kioskId/finance/transactions
+ */
+operationsRouter.get(
+  '/kiosks/:kioskId/finance/transactions',
+  requireOperatorAuth,
+  requireKioskOwnerAuth,
+  async (req: Request, res: Response) => {
+    try {
+      const authSession = (req as any).operatorSession as OperatorSessionPayload;
+      const kioskId = authSession.kioskId;
+      if (!operationsStorage.getKioskFinancialReport) {
+        return res.status(501).json({ success: false, errorMessage: 'Histórico financeiro indisponível.' });
+      }
+      const filters = parseFinancialFilterQuery(req.query);
+      const report = await operationsStorage.getKioskFinancialReport({
+        kioskId,
+        ...filters,
+      });
+      return res.status(200).json({
+        success: true,
+        kioskId,
+        transactions: report.transactions,
+        totalMatching: report.totalTransactionsMatching,
+        startDate: report.startDate,
+        endDate: report.endDate,
+      });
+    } catch (err: any) {
+      const msg = sanitizeErrorMessage(err, 'Erro ao listar histórico de pagamentos.');
+      const isBadRequest =
+        msg.includes('inválid') || msg.includes('data inicial') || msg.includes('período');
+      return res.status(isBadRequest ? 400 : 500).json({ success: false, errorMessage: msg });
+    }
+  }
+);
+
+/**
+ * GET /api/kiosks/:kioskId/finance/transactions/:entryId
+ */
+operationsRouter.get(
+  '/kiosks/:kioskId/finance/transactions/:entryId',
+  requireOperatorAuth,
+  requireKioskOwnerAuth,
+  async (req: Request, res: Response) => {
+    try {
+      const authSession = (req as any).operatorSession as OperatorSessionPayload;
+      const kioskId = authSession.kioskId;
+      const entryId = String(req.params.entryId || '').trim();
+      if (!entryId) {
+        return res.status(400).json({ success: false, errorMessage: 'ID do pagamento é obrigatório.' });
+      }
+      if (!operationsStorage.getKioskFinancialTransactionById) {
+        return res.status(501).json({ success: false, errorMessage: 'Consulta de detalhe indisponível.' });
+      }
+      const transaction = await operationsStorage.getKioskFinancialTransactionById(kioskId, entryId);
+      if (!transaction) {
+        return res.status(404).json({
+          success: false,
+          errorMessage: 'Pagamento não encontrado neste quiosque.',
+        });
+      }
+      return res.status(200).json({ success: true, transaction });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        errorMessage: sanitizeErrorMessage(err, 'Erro ao consultar detalhe do pagamento.'),
+      });
+    }
+  }
+);
+
+/**
+ * PATCH /api/kiosks/:kioskId/finance/transactions/:entryId/status
+ */
+operationsRouter.patch(
+  '/kiosks/:kioskId/finance/transactions/:entryId/status',
+  requireOperatorAuth,
+  requireKioskOwnerAuth,
+  async (req: Request, res: Response) => {
+    try {
+      const authSession = (req as any).operatorSession as OperatorSessionPayload;
+      const kioskId = authSession.kioskId;
+      const entryId = String(req.params.entryId || '').trim();
+      const newStatus = req.body?.status;
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : null;
+
+      if (!entryId) {
+        return res.status(400).json({ success: false, errorMessage: 'ID do pagamento é obrigatório.' });
+      }
+      if (!isValidPaymentEntryStatus(newStatus)) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Status inválido. Use: confirmado, pendente, cancelado ou estornado.',
+        });
+      }
+      if (!operationsStorage.updateFinancialTransactionStatus) {
+        return res.status(501).json({ success: false, errorMessage: 'Atualização de status indisponível.' });
+      }
+
+      const transaction = await operationsStorage.updateFinancialTransactionStatus({
+        kioskId,
+        entryId,
+        newStatus,
+        reason,
+        updatedByOperatorId: authSession.operatorId,
+        updatedByName: authSession.name || 'Proprietário',
+        deviceId: authSession.deviceId,
+        clientIp: getClientIp(req),
+      });
+
+      return res.status(200).json({ success: true, transaction });
+    } catch (err: any) {
+      const msg = sanitizeErrorMessage(err, 'Erro ao atualizar status do pagamento.');
+      const code = msg.includes('não encontrado')
+        ? 404
+        : msg.includes('não permitida') || msg.includes('inválido')
+        ? 409
+        : 500;
+      return res.status(code).json({ success: false, errorMessage: msg });
+    }
+  }
+);
+
+/**
+ * GET /api/kiosks/:kioskId/finance/export/csv
+ */
+operationsRouter.get(
+  '/kiosks/:kioskId/finance/export/csv',
+  requireOperatorAuth,
+  requireKioskOwnerAuth,
+  async (req: Request, res: Response) => {
+    try {
+      const authSession = (req as any).operatorSession as OperatorSessionPayload;
+      const kioskId = authSession.kioskId;
+      if (!operationsStorage.getKioskFinancialReport) {
+        return res.status(501).json({ success: false, errorMessage: 'Exportação indisponível.' });
+      }
+      const filters = parseFinancialFilterQuery({ ...req.query, limit: '2000' });
+      const report = await operationsStorage.getKioskFinancialReport({ kioskId, ...filters });
+      const csv = buildFinancialCsv(report);
+      const safeFileName = `praiapay-financeiro-${report.startDate}-a-${report.endDate}.csv`;
+
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return res.status(200).send(csv);
+    } catch (err: any) {
+      const msg = sanitizeErrorMessage(err, 'Erro ao exportar relatório CSV.');
+      const code = msg.includes('inválid') || msg.includes('data inicial') ? 400 : 500;
+      return res.status(code).json({ success: false, errorMessage: msg });
+    }
+  }
+);
+
+/**
+ * GET /api/kiosks/:kioskId/finance/export/pdf
+ */
+operationsRouter.get(
+  '/kiosks/:kioskId/finance/export/pdf',
+  requireOperatorAuth,
+  requireKioskOwnerAuth,
+  async (req: Request, res: Response) => {
+    try {
+      const authSession = (req as any).operatorSession as OperatorSessionPayload;
+      const kioskId = authSession.kioskId;
+      if (!operationsStorage.getKioskFinancialReport) {
+        return res.status(501).json({ success: false, errorMessage: 'Exportação indisponível.' });
+      }
+      const filters = parseFinancialFilterQuery({ ...req.query, limit: '500' });
+      const report = await operationsStorage.getKioskFinancialReport({ kioskId, ...filters });
+      const pdfBuffer = buildFinancialPdfBuffer(report);
+      const safeFileName = `praiapay-financeiro-${report.startDate}-a-${report.endDate}.pdf`;
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Length', String(pdfBuffer.length));
+      return res.status(200).send(pdfBuffer);
+    } catch (err: any) {
+      const msg = sanitizeErrorMessage(err, 'Erro ao exportar relatório PDF.');
+      const code = msg.includes('inválid') || msg.includes('data inicial') ? 400 : 500;
+      return res.status(code).json({ success: false, errorMessage: msg });
+    }
+  }
+);
+

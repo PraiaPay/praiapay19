@@ -22,6 +22,13 @@ import {
   ClosedComandaReceipt,
   ZeroConsumptionClosingRecord,
   AttendantCallEntry,
+  PosPaymentModality,
+  PaymentEntryStatus,
+  FinancialPeriodPreset,
+  KioskPaymentModalityRates,
+  FinancialRateHistoryEntry,
+  FinancialReportSummary,
+  FinancialTransactionEntry,
 } from '../../data/kiosksData';
 
 export interface PublicKioskProfile {
@@ -293,7 +300,7 @@ export interface AdminActionTicketRecord {
 export interface FinalizeBillClosingParams {
   kioskId: string;
   umbrellaNumber: number;
-  paymentEntries?: Array<{ modality: 'credito' | 'debito' | 'pix'; amount: number }>;
+  paymentEntries?: Array<{ modality: PosPaymentModality; amount: number }>;
   posAmountReceived?: number;
   posDifference?: number;
   providedSubtotal?: number;
@@ -919,6 +926,42 @@ export interface IOperationsStorage {
   getLatestClosedReceipt?(params: { kioskId: string; umbrellaNumber?: number; phoneHash?: string; deviceId?: string; comandaToken?: string }): Promise<ClosedComandaReceipt | null>;
   saveClosedReceipt?(receipt: Omit<ClosedComandaReceipt, 'createdAt'>): Promise<ClosedComandaReceipt>;
 
+  // Módulo Financeiro Completo (Taxas por Modalidade, Relatórios e Histórico)
+  getKioskPaymentRates?(kioskId: string): Promise<KioskPaymentModalityRates>;
+  updateKioskPaymentRates?(params: {
+    kioskId: string;
+    rates: { credito: number; debito: number; pix: number; dinheiro: number };
+    updatedByOperatorId?: string;
+    updatedByName?: string;
+    deviceId?: string;
+    clientIp?: string;
+  }): Promise<{ rates: KioskPaymentModalityRates; history: FinancialRateHistoryEntry[] }>;
+  getKioskPaymentRateHistory?(kioskId: string, limit?: number): Promise<FinancialRateHistoryEntry[]>;
+  getKioskFinancialReport?(params: {
+    kioskId: string;
+    periodPreset?: FinancialPeriodPreset | string | null;
+    startDate?: string | null;
+    endDate?: string | null;
+    modality?: PosPaymentModality | null;
+    status?: PaymentEntryStatus | null;
+    search?: string | null;
+    limit?: number;
+  }): Promise<FinancialReportSummary>;
+  getKioskFinancialTransactionById?(
+    kioskId: string,
+    entryId: string
+  ): Promise<FinancialTransactionEntry | null>;
+  updateFinancialTransactionStatus?(params: {
+    kioskId: string;
+    entryId: string;
+    newStatus: PaymentEntryStatus;
+    reason?: string | null;
+    updatedByOperatorId?: string;
+    updatedByName?: string;
+    deviceId?: string;
+    clientIp?: string;
+  }): Promise<FinancialTransactionEntry>;
+
   // Manutenção e ciclo de vida
   archivePastOrders(kioskId: string, umbrellaNumber: number): Promise<void>;
   assertSchemaReady?(): Promise<void>;
@@ -1499,7 +1542,7 @@ export interface KioskSalesHistoryItem {
   dayTipsCollected: number;
   posAmountReceived: number | null;
   paymentMethod?: string | null;
-  paymentEntries?: Array<{ modality: 'credito' | 'debito' | 'pix'; amount: number }>;
+  paymentEntries?: Array<{ modality: PosPaymentModality; amount: number }>;
   commissionPercentage: number;
   commissionDue: number;
   paymentStatus: DailyClosingPaymentStatus;
@@ -1521,7 +1564,7 @@ export interface KioskClosedReceiptHistoryItem {
   peopleCount: number;
   amountPerPerson: number;
   paymentMethod: string;
-  paymentEntries?: Array<{ modality: 'credito' | 'debito' | 'pix'; amount: number }>;
+  paymentEntries?: Array<{ modality: PosPaymentModality; amount: number }>;
   posAmountReceived?: number;
   posDifference?: number;
   closedByAttendantName?: string;

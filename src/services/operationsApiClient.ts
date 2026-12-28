@@ -22,6 +22,13 @@ import {
   ZeroConsumptionClosingRecord,
   BillClosingRequest,
   AttendantCallEntry,
+  PosPaymentModality,
+  PaymentEntryStatus,
+  FinancialPeriodPreset,
+  KioskPaymentModalityRates,
+  FinancialRateHistoryEntry,
+  FinancialReportSummary,
+  FinancialTransactionEntry,
 } from '../data/kiosksData';
 import type { VerificationProofToken } from './contactVerification';
 import type {
@@ -1951,7 +1958,7 @@ export class OperationsApiClient {
   async finalizeBillClosing(data: {
     kioskId: string;
     umbrellaNumber: number;
-    paymentEntries: Array<{ modality: 'credito' | 'debito' | 'pix'; amount: number }>;
+    paymentEntries: Array<{ modality: PosPaymentModality; amount: number }>;
     posAmountReceived?: number;
     posDifference?: number;
     subtotal?: number;
@@ -1969,7 +1976,7 @@ export class OperationsApiClient {
     if (!Array.isArray(data.paymentEntries)) {
       return {
         success: false,
-        errorMessage: 'Informe ao menos uma modalidade de pagamento (Crédito, Débito ou Pix) e o respectivo valor.',
+        errorMessage: 'Informe ao menos uma modalidade de pagamento (Crédito, Débito, Pix ou Dinheiro) e o respectivo valor.',
         statusCode: 400,
       };
     }
@@ -3206,6 +3213,236 @@ export class OperationsApiClient {
         notice: res.data.notice,
       },
     };
+  }
+
+  // ==========================================================================
+  // MÓDULO FINANCEIRO COMPLETO (TAXAS, RELATÓRIOS, HISTÓRICO E EXPORTAÇÃO)
+  // ==========================================================================
+
+  private buildFinancialQueryString(params: {
+    periodPreset?: FinancialPeriodPreset;
+    startDate?: string;
+    endDate?: string;
+    modality?: PosPaymentModality | 'todas';
+    status?: PaymentEntryStatus | 'todos';
+    search?: string;
+    limit?: number;
+  }): string {
+    const qs = new URLSearchParams();
+    if (params.periodPreset) qs.set('periodPreset', params.periodPreset);
+    if (params.startDate) qs.set('startDate', params.startDate);
+    if (params.endDate) qs.set('endDate', params.endDate);
+    if (params.modality && params.modality !== 'todas') qs.set('modality', params.modality);
+    if (params.status && params.status !== 'todos') qs.set('status', params.status);
+    if (params.search && params.search.trim()) qs.set('search', params.search.trim());
+    if (params.limit && params.limit > 0) qs.set('limit', String(Math.floor(params.limit)));
+    const str = qs.toString();
+    return str ? `?${str}` : '';
+  }
+
+  async getKioskPaymentRates(
+    kioskId: string
+  ): Promise<ApiResult<{ rates: KioskPaymentModalityRates; history: FinancialRateHistoryEntry[] }>> {
+    const token = this.getOperatorToken(kioskId);
+    if (!token) {
+      return {
+        success: false,
+        statusCode: 401,
+        errorMessage: 'Sessão de proprietário necessária para consultar taxas de pagamento.',
+      };
+    }
+    const res = await this.request<{
+      success: boolean;
+      rates: KioskPaymentModalityRates;
+      history: FinancialRateHistoryEntry[];
+    }>(`/kiosks/${encodeURIComponent(kioskId)}/finance/rates`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.success || !res.data?.rates) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao consultar taxas de pagamento.',
+        statusCode: res.statusCode,
+      };
+    }
+    return {
+      success: true,
+      statusCode: res.statusCode,
+      data: {
+        rates: res.data.rates,
+        history: Array.isArray(res.data.history) ? res.data.history : [],
+      },
+    };
+  }
+
+  async updateKioskPaymentRates(
+    kioskId: string,
+    rates: { credito: number; debito: number; pix: number; dinheiro: number }
+  ): Promise<ApiResult<{ rates: KioskPaymentModalityRates; history: FinancialRateHistoryEntry[] }>> {
+    const token = this.getOperatorToken(kioskId);
+    if (!token) {
+      return {
+        success: false,
+        statusCode: 401,
+        errorMessage: 'Sessão de proprietário necessária para alterar taxas de pagamento.',
+      };
+    }
+    const res = await this.request<{
+      success: boolean;
+      rates: KioskPaymentModalityRates;
+      history: FinancialRateHistoryEntry[];
+    }>(`/kiosks/${encodeURIComponent(kioskId)}/finance/rates`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify(rates),
+    });
+    if (!res.success || !res.data?.rates) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao salvar taxas de pagamento.',
+        statusCode: res.statusCode,
+      };
+    }
+    return {
+      success: true,
+      statusCode: res.statusCode,
+      data: {
+        rates: res.data.rates,
+        history: Array.isArray(res.data.history) ? res.data.history : [],
+      },
+    };
+  }
+
+  async getKioskFinancialSummary(
+    kioskId: string,
+    filters: {
+      periodPreset?: FinancialPeriodPreset;
+      startDate?: string;
+      endDate?: string;
+      modality?: PosPaymentModality | 'todas';
+      status?: PaymentEntryStatus | 'todos';
+      search?: string;
+      limit?: number;
+    } = {}
+  ): Promise<ApiResult<{ report: FinancialReportSummary }>> {
+    const token = this.getOperatorToken(kioskId);
+    if (!token) {
+      return {
+        success: false,
+        statusCode: 401,
+        errorMessage: 'Sessão de proprietário necessária para acessar o módulo financeiro.',
+      };
+    }
+    const qs = this.buildFinancialQueryString(filters);
+    const res = await this.request<{ success: boolean; report: FinancialReportSummary }>(
+      `/kiosks/${encodeURIComponent(kioskId)}/finance/summary${qs}`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
+    if (!res.success || !res.data?.report) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao carregar relatório financeiro.',
+        statusCode: res.statusCode,
+      };
+    }
+    return {
+      success: true,
+      statusCode: res.statusCode,
+      data: { report: res.data.report },
+    };
+  }
+
+  async updateFinancialTransactionStatus(
+    kioskId: string,
+    entryId: string,
+    status: PaymentEntryStatus,
+    reason?: string
+  ): Promise<ApiResult<{ transaction: FinancialTransactionEntry }>> {
+    const token = this.getOperatorToken(kioskId);
+    if (!token) {
+      return {
+        success: false,
+        statusCode: 401,
+        errorMessage: 'Sessão de proprietário necessária para alterar o status do pagamento.',
+      };
+    }
+    const res = await this.request<{ success: boolean; transaction: FinancialTransactionEntry }>(
+      `/kiosks/${encodeURIComponent(kioskId)}/finance/transactions/${encodeURIComponent(entryId)}/status`,
+      {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ status, reason: reason || undefined }),
+      }
+    );
+    if (!res.success || !res.data?.transaction) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao atualizar status do pagamento.',
+        statusCode: res.statusCode,
+      };
+    }
+    return {
+      success: true,
+      statusCode: res.statusCode,
+      data: { transaction: res.data.transaction },
+    };
+  }
+
+  async downloadKioskFinancialExport(
+    kioskId: string,
+    format: 'csv' | 'pdf',
+    filters: {
+      periodPreset?: FinancialPeriodPreset;
+      startDate?: string;
+      endDate?: string;
+      modality?: PosPaymentModality | 'todas';
+      status?: PaymentEntryStatus | 'todos';
+      search?: string;
+    } = {}
+  ): Promise<{ success: boolean; errorMessage?: string; blob?: Blob; fileName?: string }> {
+    const token = this.getOperatorToken(kioskId);
+    if (!token) {
+      return {
+        success: false,
+        errorMessage: 'Sessão de proprietário necessária para exportar o relatório.',
+      };
+    }
+    try {
+      const qs = this.buildFinancialQueryString(filters);
+      const response = await fetch(
+        `${this.baseUrl}/kiosks/${encodeURIComponent(kioskId)}/finance/export/${format}${qs}`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+      if (!response.ok) {
+        let errMsg = `Erro ao gerar relatório ${format.toUpperCase()}.`;
+        try {
+          const json = await response.json();
+          if (json?.errorMessage) errMsg = json.errorMessage;
+        } catch {
+          // ignore
+        }
+        return { success: false, errorMessage: errMsg };
+      }
+      const disposition = response.headers.get('Content-Disposition') || '';
+      const fileMatch = /filename="([^"]+)"/.exec(disposition);
+      const fileName =
+        fileMatch?.[1] ||
+        `praiapay-financeiro.${format}`;
+      const blob = await response.blob();
+      return { success: true, blob, fileName };
+    } catch (err: any) {
+      return {
+        success: false,
+        errorMessage: err?.message || `Falha de rede ao exportar ${format.toUpperCase()}.`,
+      };
+    }
   }
 }
 

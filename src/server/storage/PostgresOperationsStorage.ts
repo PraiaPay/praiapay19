@@ -141,7 +141,18 @@ import type {
   ApplyCustomerRestrictionResult,
 } from './IOperationsStorage.js';
 import { hydrateKioskAttendants } from './kioskAttendantHydration.js';
-import type { ClosedComandaReceipt, ClosedReceiptItem, PosPaymentEntry } from '../../data/kiosksData.js';
+import type {
+  ClosedComandaReceipt,
+  ClosedReceiptItem,
+  PosPaymentEntry,
+  PosPaymentModality,
+  PaymentEntryStatus,
+  FinancialPeriodPreset,
+  KioskPaymentModalityRates,
+  FinancialRateHistoryEntry,
+  FinancialReportSummary,
+  FinancialTransactionEntry,
+} from '../../data/kiosksData.js';
 import {
   toCents,
   fromCents,
@@ -165,7 +176,19 @@ import {
   PosUnderpaymentError,
   validatePosPaymentEntries,
   isValidPosPaymentModality,
+  POS_PAYMENT_MODALITIES,
+  DEFAULT_PAYMENT_MODALITY_RATES,
+  validatePaymentFeePercentage,
+  calculatePaymentModalityFee,
+  isValidPaymentEntryStatus,
+  resolveFinancialDateRange,
+  ALLOWED_PAYMENT_STATUS_TRANSITIONS,
 } from '../utils/financialMath.js';
+import {
+  buildFinancialReportFromRows,
+  normalizeRawFinancialRow,
+  type RawFinancialPaymentRow,
+} from '../utils/financialReportBuilder.js';
 import { runPendingMigrations, checkSchemaReady } from '../../db/migrator.js';
 import { maskEmail, maskPhone, sanitizeAuditValue } from '../utils/sensitiveRedaction.js';
 import { validateDocument, formatCPF, formatCNPJ } from '../../utils/documentValidator.js';
@@ -4348,15 +4371,36 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         ]
       );
 
+      const ratesRes = await client.query(
+        `SELECT modality, fee_percentage FROM kiosk_payment_modality_rates WHERE kiosk_id = $1`,
+        [kioskId]
+      );
+      const snapshotRates: Record<PosPaymentModality, number> = {
+        ...DEFAULT_PAYMENT_MODALITY_RATES,
+      };
+      for (const r of ratesRes.rows) {
+        const mod = r.modality;
+        if (isValidPosPaymentModality(mod)) {
+          const parsed = Number(r.fee_percentage);
+          if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 100) {
+            snapshotRates[mod] = Math.round(parsed * 100) / 100;
+          }
+        }
+      }
+
       for (let idx = 0; idx < validatedPayment.entries.length; idx++) {
         const entry = validatedPayment.entries[idx];
+        const feeCalc = calculatePaymentModalityFee(entry.amountCents, snapshotRates[entry.modality] ?? 0);
+        const entryId = `cpe_${now}_${umbrellaNumber}_${idx}_${crypto.randomUUID().slice(0, 8)}`;
         await client.query(
           `INSERT INTO comanda_payment_entries (
             id, receipt_id, daily_closing_id, kiosk_id, umbrella_number,
-            payment_method, amount, amount_cents, entry_order, created_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+            payment_method, amount, amount_cents, entry_order,
+            fee_percentage, fee_amount, fee_amount_cents, net_amount, net_amount_cents,
+            payment_status, transaction_ref, customer_name, updated_at, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'confirmado', $15, $16, $17, $18)`,
           [
-            `cpe_${now}_${umbrellaNumber}_${idx}_${crypto.randomUUID().slice(0, 8)}`,
+            entryId,
             receiptId,
             closingId,
             kioskId,
@@ -4365,6 +4409,14 @@ export class PostgresOperationsStorage implements IOperationsStorage {
             entry.amount.toFixed(2),
             entry.amountCents,
             idx,
+            feeCalc.feePercentage.toFixed(2),
+            feeCalc.feeAmount.toFixed(2),
+            feeCalc.feeCents,
+            feeCalc.netAmount.toFixed(2),
+            feeCalc.netCents,
+            entryId,
+            umbrellaRow.customer_name || 'Cliente',
+            now,
             now,
           ]
         );
@@ -12644,6 +12696,363 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         auditLogId: audit.id,
       };
     });
+  }
+
+  // ==========================================================================
+  // MÓDULO FINANCEIRO COMPLETO (TAXAS, HISTÓRICO, RELATÓRIOS E STATUS)
+  // ==========================================================================
+
+  public async getKioskPaymentRates(kioskId: string): Promise<KioskPaymentModalityRates> {
+    const res = await this.pool.query(
+      `SELECT modality, fee_percentage, updated_at, updated_by_name
+       FROM kiosk_payment_modality_rates
+       WHERE kiosk_id = $1`,
+      [kioskId]
+    );
+    const rates: KioskPaymentModalityRates = {
+      credito: 0,
+      debito: 0,
+      pix: 0,
+      dinheiro: 0,
+      updatedAt: null,
+      updatedByName: null,
+    };
+    let latestUpdatedAt = 0;
+    for (const row of res.rows) {
+      const mod = row.modality;
+      if (!isValidPosPaymentModality(mod)) continue;
+      const pct = Number(row.fee_percentage);
+      if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+        rates[mod] = Math.round(pct * 100) / 100;
+      }
+      const uAt = Number(row.updated_at || 0);
+      if (uAt >= latestUpdatedAt) {
+        latestUpdatedAt = uAt;
+        rates.updatedAt = uAt > 0 ? uAt : null;
+        rates.updatedByName = row.updated_by_name ? String(row.updated_by_name) : null;
+      }
+    }
+    return rates;
+  }
+
+  public async getKioskPaymentRateHistory(
+    kioskId: string,
+    limit: number = 50
+  ): Promise<FinancialRateHistoryEntry[]> {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit || 50)));
+    const res = await this.pool.query(
+      `SELECT id, kiosk_id, modality, previous_fee_percentage, new_fee_percentage,
+              changed_by_operator_id, changed_by_name, created_at
+       FROM financial_rate_change_history
+       WHERE kiosk_id = $1
+       ORDER BY created_at DESC
+       LIMIT $2`,
+      [kioskId, safeLimit]
+    );
+    return res.rows
+      .filter((r) => isValidPosPaymentModality(r.modality))
+      .map((r) => ({
+        id: String(r.id),
+        kioskId: String(r.kiosk_id),
+        modality: r.modality as PosPaymentModality,
+        previousFeePercentage: Number(r.previous_fee_percentage || 0),
+        newFeePercentage: Number(r.new_fee_percentage || 0),
+        changedByOperatorId: r.changed_by_operator_id ? String(r.changed_by_operator_id) : null,
+        changedByName: r.changed_by_name ? String(r.changed_by_name) : null,
+        createdAt: Number(r.created_at || 0),
+      }));
+  }
+
+  public async updateKioskPaymentRates(params: {
+    kioskId: string;
+    rates: { credito: number; debito: number; pix: number; dinheiro: number };
+    updatedByOperatorId?: string;
+    updatedByName?: string;
+    deviceId?: string;
+    clientIp?: string;
+  }): Promise<{ rates: KioskPaymentModalityRates; history: FinancialRateHistoryEntry[] }> {
+    const validated: Record<PosPaymentModality, number> = {
+      credito: 0,
+      debito: 0,
+      pix: 0,
+      dinheiro: 0,
+    };
+    for (const mod of POS_PAYMENT_MODALITIES) {
+      const check = validatePaymentFeePercentage((params.rates as any)?.[mod]);
+      if (!check.valid || check.value === null) {
+        throw new Error(`Taxa inválida para ${mod}: ${check.error || 'valor inválido.'}`);
+      }
+      validated[mod] = check.value;
+    }
+
+    const now = Date.now();
+    await this.runInTransaction(async (client) => {
+      const kioskCheck = await client.query('SELECT id FROM kiosks WHERE id = $1', [params.kioskId]);
+      if (kioskCheck.rows.length === 0) {
+        throw new Error('Quiosque não encontrado.');
+      }
+
+      const existingRes = await client.query(
+        'SELECT modality, fee_percentage FROM kiosk_payment_modality_rates WHERE kiosk_id = $1 FOR UPDATE',
+        [params.kioskId]
+      );
+      const prevMap = new Map<PosPaymentModality, number>();
+      for (const r of existingRes.rows) {
+        if (isValidPosPaymentModality(r.modality)) {
+          prevMap.set(r.modality, Number(r.fee_percentage || 0));
+        }
+      }
+
+      const changes: Array<{ modality: PosPaymentModality; from: number; to: number }> = [];
+      for (const mod of POS_PAYMENT_MODALITIES) {
+        const prev = prevMap.has(mod) ? prevMap.get(mod)! : 0;
+        const next = validated[mod];
+        await client.query(
+          `INSERT INTO kiosk_payment_modality_rates (
+            kiosk_id, modality, fee_percentage, updated_by_operator_id, updated_by_name, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+          ON CONFLICT (kiosk_id, modality)
+          DO UPDATE SET
+            fee_percentage = EXCLUDED.fee_percentage,
+            updated_by_operator_id = EXCLUDED.updated_by_operator_id,
+            updated_by_name = EXCLUDED.updated_by_name,
+            updated_at = EXCLUDED.updated_at`,
+          [
+            params.kioskId,
+            mod,
+            next.toFixed(2),
+            params.updatedByOperatorId || null,
+            params.updatedByName || 'Proprietário',
+            now,
+            now,
+          ]
+        );
+
+        if (!prevMap.has(mod) || Math.round(prev * 100) !== Math.round(next * 100)) {
+          changes.push({ modality: mod, from: prev, to: next });
+          await client.query(
+            `INSERT INTO financial_rate_change_history (
+              id, kiosk_id, modality, previous_fee_percentage, new_fee_percentage,
+              changed_by_operator_id, changed_by_name, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+            [
+              `frh_${now}_${mod}_${crypto.randomUUID().slice(0, 8)}`,
+              params.kioskId,
+              mod,
+              prev.toFixed(2),
+              next.toFixed(2),
+              params.updatedByOperatorId || null,
+              params.updatedByName || 'Proprietário',
+              now,
+            ]
+          );
+        }
+      }
+
+      if (changes.length > 0) {
+        await this.recordAuditLogWithClient(client, {
+          kioskId: params.kioskId,
+          action: 'payment_modality_rates_updated',
+          performedById: params.updatedByOperatorId || 'proprietario',
+          performedByRole: 'proprietario',
+          deviceId: params.deviceId,
+          clientIp: params.clientIp,
+          details: JSON.stringify({
+            updatedByName: params.updatedByName || 'Proprietário',
+            changes,
+            rates: validated,
+          }),
+        });
+      }
+    });
+
+    const [rates, history] = await Promise.all([
+      this.getKioskPaymentRates(params.kioskId),
+      this.getKioskPaymentRateHistory(params.kioskId, 50),
+    ]);
+    return { rates, history };
+  }
+
+  public async getKioskFinancialReport(params: {
+    kioskId: string;
+    periodPreset?: FinancialPeriodPreset | string | null;
+    startDate?: string | null;
+    endDate?: string | null;
+    modality?: PosPaymentModality | null;
+    status?: PaymentEntryStatus | null;
+    search?: string | null;
+    limit?: number;
+  }): Promise<FinancialReportSummary> {
+    const nowMs = Date.now();
+    const range = resolveFinancialDateRange({
+      preset: params.periodPreset,
+      startDate: params.startDate,
+      endDate: params.endDate,
+      nowMs,
+    });
+
+    const kioskRes = await this.pool.query('SELECT id, name FROM kiosks WHERE id = $1', [params.kioskId]);
+    if (kioskRes.rows.length === 0) {
+      throw new Error('Quiosque não encontrado.');
+    }
+    const kioskName = String(kioskRes.rows[0].name || params.kioskId);
+    const rates = await this.getKioskPaymentRates(params.kioskId);
+
+    const selectSql = `
+      SELECT
+        e.id, e.receipt_id, e.daily_closing_id, e.kiosk_id, e.umbrella_number,
+        COALESCE(e.customer_name, r.customer_name) AS customer_name,
+        e.payment_method, e.amount, e.amount_cents, e.entry_order,
+        e.fee_percentage, e.fee_amount, e.fee_amount_cents,
+        e.net_amount, e.net_amount_cents, e.payment_status, e.transaction_ref,
+        e.status_updated_at, e.status_updated_by, e.status_reason, e.created_at,
+        r.subtotal AS receipt_subtotal,
+        r.tip_included AS receipt_tip_included,
+        r.tip_amount AS receipt_tip_amount,
+        r.total_amount AS receipt_total_amount,
+        r.payment_method AS receipt_payment_method,
+        r.closed_by_attendant_name
+      FROM comanda_payment_entries e
+      LEFT JOIN closed_comanda_receipts r ON r.id = e.receipt_id AND r.kiosk_id = e.kiosk_id
+      WHERE e.kiosk_id = $1 AND e.created_at >= $2 AND e.created_at <= $3
+      ORDER BY e.created_at DESC, e.entry_order ASC
+    `;
+
+    const [currentRes, prevRes] = await Promise.all([
+      this.pool.query(selectSql, [params.kioskId, range.startMs, range.endMs]),
+      this.pool.query(selectSql, [params.kioskId, range.previousStartMs, range.previousEndMs]),
+    ]);
+
+    return buildFinancialReportFromRows({
+      kioskId: params.kioskId,
+      kioskName,
+      rates,
+      periodPreset: range.preset,
+      startDate: range.startDate,
+      endDate: range.endDate,
+      modalityFilter: params.modality || null,
+      statusFilter: params.status || null,
+      search: params.search || null,
+      currentPeriodRows: currentRes.rows as RawFinancialPaymentRow[],
+      previousPeriodRows: prevRes.rows as RawFinancialPaymentRow[],
+      nowMs,
+      limit: params.limit,
+    });
+  }
+
+  public async getKioskFinancialTransactionById(
+    kioskId: string,
+    entryId: string
+  ): Promise<FinancialTransactionEntry | null> {
+    const res = await this.pool.query(
+      `SELECT
+        e.id, e.receipt_id, e.daily_closing_id, e.kiosk_id, e.umbrella_number,
+        COALESCE(e.customer_name, r.customer_name) AS customer_name,
+        e.payment_method, e.amount, e.amount_cents, e.entry_order,
+        e.fee_percentage, e.fee_amount, e.fee_amount_cents,
+        e.net_amount, e.net_amount_cents, e.payment_status, e.transaction_ref,
+        e.status_updated_at, e.status_updated_by, e.status_reason, e.created_at,
+        r.subtotal AS receipt_subtotal,
+        r.tip_included AS receipt_tip_included,
+        r.tip_amount AS receipt_tip_amount,
+        r.total_amount AS receipt_total_amount,
+        r.payment_method AS receipt_payment_method,
+        r.closed_by_attendant_name
+      FROM comanda_payment_entries e
+      LEFT JOIN closed_comanda_receipts r ON r.id = e.receipt_id AND r.kiosk_id = e.kiosk_id
+      WHERE e.kiosk_id = $1 AND e.id = $2
+      LIMIT 1`,
+      [kioskId, entryId]
+    );
+    if (res.rows.length === 0) return null;
+    return normalizeRawFinancialRow(res.rows[0] as RawFinancialPaymentRow);
+  }
+
+  public async updateFinancialTransactionStatus(params: {
+    kioskId: string;
+    entryId: string;
+    newStatus: PaymentEntryStatus;
+    reason?: string | null;
+    updatedByOperatorId?: string;
+    updatedByName?: string;
+    deviceId?: string;
+    clientIp?: string;
+  }): Promise<FinancialTransactionEntry> {
+    if (!isValidPaymentEntryStatus(params.newStatus)) {
+      throw new Error('Status de pagamento inválido.');
+    }
+    const cleanReason = String(params.reason || '').trim().slice(0, 300) || null;
+    const now = Date.now();
+
+    await this.runInTransaction(async (client) => {
+      const existingRes = await client.query(
+        'SELECT * FROM comanda_payment_entries WHERE kiosk_id = $1 AND id = $2 FOR UPDATE',
+        [params.kioskId, params.entryId]
+      );
+      if (existingRes.rows.length === 0) {
+        throw new Error('Registro de pagamento não encontrado neste quiosque.');
+      }
+      const row = existingRes.rows[0];
+      const currentStatusRaw = String(row.payment_status || 'confirmado').trim();
+      const currentStatus: PaymentEntryStatus = isValidPaymentEntryStatus(currentStatusRaw)
+        ? currentStatusRaw
+        : 'confirmado';
+
+      if (currentStatus === params.newStatus) {
+        return;
+      }
+
+      const allowed = ALLOWED_PAYMENT_STATUS_TRANSITIONS[currentStatus] || [];
+      if (!allowed.includes(params.newStatus)) {
+        throw new Error(
+          `Transição de status não permitida: "${currentStatus}" → "${params.newStatus}".`
+        );
+      }
+
+      await client.query(
+        `UPDATE comanda_payment_entries
+         SET payment_status = $1,
+             status_updated_at = $2,
+             status_updated_by = $3,
+             status_reason = $4,
+             updated_at = $2
+         WHERE kiosk_id = $5 AND id = $6`,
+        [
+          params.newStatus,
+          now,
+          params.updatedByName || 'Proprietário',
+          cleanReason,
+          params.kioskId,
+          params.entryId,
+        ]
+      );
+
+      await this.recordAuditLogWithClient(client, {
+        kioskId: params.kioskId,
+        action: 'financial_payment_status_updated',
+        performedById: params.updatedByOperatorId || 'proprietario',
+        performedByRole: 'proprietario',
+        deviceId: params.deviceId,
+        clientIp: params.clientIp,
+        details: JSON.stringify({
+          entryId: params.entryId,
+          receiptId: row.receipt_id,
+          umbrellaNumber: row.umbrella_number,
+          modality: row.payment_method,
+          amount: Number(row.amount),
+          previousStatus: currentStatus,
+          newStatus: params.newStatus,
+          reason: cleanReason,
+          updatedByName: params.updatedByName || 'Proprietário',
+        }),
+      });
+    });
+
+    const updated = await this.getKioskFinancialTransactionById(params.kioskId, params.entryId);
+    if (!updated) {
+      throw new Error('Falha ao carregar registro financeiro atualizado.');
+    }
+    return updated;
   }
 
   public async close(): Promise<void> {

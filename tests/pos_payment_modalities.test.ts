@@ -730,8 +730,8 @@ async function runTests() {
     assert.equal(overpaid.status, 400);
     assert.equal(overpaid.json.errorMessage, POS_OVERPAYMENT_ERROR_MESSAGE);
 
-    // 9. Modalidades inválidas: card_100, dinheiro, "", null
-    for (const badMod of ['card_100', 'dinheiro', '', null]) {
+    // 9. Modalidades inválidas: card_100, boleto, cheque, "", null ('dinheiro' agora é modalidade válida!)
+    for (const badMod of ['card_100', 'boleto', 'cheque', '', null]) {
       const res = await postFinalizeRaw({
         kioskId,
         umbrellaNumber: 6,

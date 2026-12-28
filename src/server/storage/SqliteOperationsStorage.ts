@@ -176,7 +176,28 @@ import {
   PosPaymentValidationError,
   validatePosPaymentEntries,
   isValidPosPaymentModality,
+  POS_PAYMENT_MODALITIES,
+  DEFAULT_PAYMENT_MODALITY_RATES,
+  validatePaymentFeePercentage,
+  calculatePaymentModalityFee,
+  isValidPaymentEntryStatus,
+  resolveFinancialDateRange,
+  ALLOWED_PAYMENT_STATUS_TRANSITIONS,
 } from '../utils/financialMath.js';
+import {
+  buildFinancialReportFromRows,
+  normalizeRawFinancialRow,
+  type RawFinancialPaymentRow,
+} from '../utils/financialReportBuilder.js';
+import type {
+  PosPaymentModality,
+  PaymentEntryStatus,
+  FinancialPeriodPreset,
+  KioskPaymentModalityRates,
+  FinancialRateHistoryEntry,
+  FinancialReportSummary,
+  FinancialTransactionEntry,
+} from '../../data/kiosksData.js';
 
 import {
   hashPassword,
@@ -1551,18 +1572,161 @@ export class SqliteOperationsStorage implements IOperationsStorage {
         daily_closing_id TEXT REFERENCES daily_closings(id) ON DELETE SET NULL,
         kiosk_id TEXT NOT NULL,
         umbrella_number INTEGER NOT NULL,
-        payment_method TEXT NOT NULL CHECK (payment_method IN ('credito', 'debito', 'pix')),
+        payment_method TEXT NOT NULL CHECK (payment_method IN ('credito', 'debito', 'pix', 'dinheiro')),
         amount REAL NOT NULL CHECK (amount > 0),
         amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
         entry_order INTEGER NOT NULL DEFAULT 0,
+        fee_percentage REAL NOT NULL DEFAULT 0 CHECK (fee_percentage >= 0 AND fee_percentage <= 100),
+        fee_amount REAL NOT NULL DEFAULT 0 CHECK (fee_amount >= 0),
+        fee_amount_cents INTEGER NOT NULL DEFAULT 0 CHECK (fee_amount_cents >= 0),
+        net_amount REAL NOT NULL DEFAULT 0 CHECK (net_amount >= 0),
+        net_amount_cents INTEGER NOT NULL DEFAULT 0 CHECK (net_amount_cents >= 0),
+        payment_status TEXT NOT NULL DEFAULT 'confirmado' CHECK (payment_status IN ('confirmado', 'pendente', 'cancelado', 'estornado')),
+        transaction_ref TEXT,
+        customer_name TEXT,
+        status_updated_at INTEGER,
+        status_updated_by TEXT,
+        status_reason TEXT,
+        updated_at INTEGER,
         created_at INTEGER NOT NULL
       );
+    `);
+
+    // Migração incremental idempotente: se tabela antiga não aceitava 'dinheiro' ou não tinha colunas de snapshot
+    try {
+      const tableMeta = this.db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'comanda_payment_entries'")
+        .get() as { sql?: string } | undefined;
+      const ddl = String(tableMeta?.sql || '');
+      const existingCols = this.db
+        .prepare('PRAGMA table_info(comanda_payment_entries)')
+        .all() as Array<{ name: string }>;
+      const colSet = new Set(existingCols.map((c) => c.name));
+
+      if (ddl && !ddl.includes("'dinheiro'")) {
+        this.db.exec('PRAGMA foreign_keys = OFF;');
+        this.db.exec('BEGIN TRANSACTION;');
+        try {
+          this.db.exec(`
+            CREATE TABLE comanda_payment_entries_v2 (
+              id TEXT PRIMARY KEY,
+              receipt_id TEXT NOT NULL REFERENCES closed_comanda_receipts(id) ON DELETE CASCADE,
+              daily_closing_id TEXT REFERENCES daily_closings(id) ON DELETE SET NULL,
+              kiosk_id TEXT NOT NULL,
+              umbrella_number INTEGER NOT NULL,
+              payment_method TEXT NOT NULL CHECK (payment_method IN ('credito', 'debito', 'pix', 'dinheiro')),
+              amount REAL NOT NULL CHECK (amount > 0),
+              amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+              entry_order INTEGER NOT NULL DEFAULT 0,
+              fee_percentage REAL NOT NULL DEFAULT 0 CHECK (fee_percentage >= 0 AND fee_percentage <= 100),
+              fee_amount REAL NOT NULL DEFAULT 0 CHECK (fee_amount >= 0),
+              fee_amount_cents INTEGER NOT NULL DEFAULT 0 CHECK (fee_amount_cents >= 0),
+              net_amount REAL NOT NULL DEFAULT 0 CHECK (net_amount >= 0),
+              net_amount_cents INTEGER NOT NULL DEFAULT 0 CHECK (net_amount_cents >= 0),
+              payment_status TEXT NOT NULL DEFAULT 'confirmado' CHECK (payment_status IN ('confirmado', 'pendente', 'cancelado', 'estornado')),
+              transaction_ref TEXT,
+              customer_name TEXT,
+              status_updated_at INTEGER,
+              status_updated_by TEXT,
+              status_reason TEXT,
+              updated_at INTEGER,
+              created_at INTEGER NOT NULL
+            );
+            INSERT INTO comanda_payment_entries_v2 (
+              id, receipt_id, daily_closing_id, kiosk_id, umbrella_number,
+              payment_method, amount, amount_cents, entry_order,
+              fee_percentage, fee_amount, fee_amount_cents,
+              net_amount, net_amount_cents, payment_status,
+              transaction_ref, updated_at, created_at
+            )
+            SELECT
+              id, receipt_id, daily_closing_id, kiosk_id, umbrella_number,
+              payment_method, amount, amount_cents, entry_order,
+              0, 0, 0,
+              amount, amount_cents, 'confirmado',
+              id, created_at, created_at
+            FROM comanda_payment_entries;
+            DROP TABLE comanda_payment_entries;
+            ALTER TABLE comanda_payment_entries_v2 RENAME TO comanda_payment_entries;
+          `);
+          this.db.exec('COMMIT;');
+        } catch (migErr) {
+          this.db.exec('ROLLBACK;');
+          throw migErr;
+        } finally {
+          this.db.exec('PRAGMA foreign_keys = ON;');
+        }
+      } else {
+        const missingCols: Array<[string, string]> = [
+          ['fee_percentage', 'REAL NOT NULL DEFAULT 0'],
+          ['fee_amount', 'REAL NOT NULL DEFAULT 0'],
+          ['fee_amount_cents', 'INTEGER NOT NULL DEFAULT 0'],
+          ['net_amount', 'REAL NOT NULL DEFAULT 0'],
+          ['net_amount_cents', 'INTEGER NOT NULL DEFAULT 0'],
+          ['payment_status', "TEXT NOT NULL DEFAULT 'confirmado'"],
+          ['transaction_ref', 'TEXT'],
+          ['customer_name', 'TEXT'],
+          ['status_updated_at', 'INTEGER'],
+          ['status_updated_by', 'TEXT'],
+          ['status_reason', 'TEXT'],
+          ['updated_at', 'INTEGER'],
+        ];
+        for (const [name, def] of missingCols) {
+          if (!colSet.has(name)) {
+            this.db.exec(`ALTER TABLE comanda_payment_entries ADD COLUMN ${name} ${def};`);
+          }
+        }
+      }
+
+      this.db.exec(`
+        UPDATE comanda_payment_entries
+        SET net_amount = amount,
+            net_amount_cents = amount_cents,
+            transaction_ref = COALESCE(transaction_ref, id),
+            updated_at = COALESCE(updated_at, created_at)
+        WHERE fee_amount_cents = 0 AND net_amount_cents = 0 AND amount_cents > 0;
+      `);
+    } catch (err) {
+      console.error('[SQLITE MIGRATION] Aviso ao atualizar comanda_payment_entries:', err);
+    }
+
+    this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_comanda_payment_entries_receipt
+        ON comanda_payment_entries (receipt_id, entry_order);
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_comanda_payment_entries_receipt_order
         ON comanda_payment_entries (receipt_id, entry_order);
       CREATE INDEX IF NOT EXISTS idx_comanda_payment_entries_closing
         ON comanda_payment_entries (daily_closing_id);
       CREATE INDEX IF NOT EXISTS idx_comanda_payment_entries_kiosk_created
         ON comanda_payment_entries (kiosk_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_comanda_payment_entries_kiosk_method_created
+        ON comanda_payment_entries (kiosk_id, payment_method, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_comanda_payment_entries_kiosk_status_created
+        ON comanda_payment_entries (kiosk_id, payment_status, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS kiosk_payment_modality_rates (
+        kiosk_id TEXT NOT NULL,
+        modality TEXT NOT NULL CHECK (modality IN ('credito', 'debito', 'pix', 'dinheiro')),
+        fee_percentage REAL NOT NULL DEFAULT 0 CHECK (fee_percentage >= 0 AND fee_percentage <= 100),
+        updated_by_operator_id TEXT,
+        updated_by_name TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (kiosk_id, modality)
+      );
+
+      CREATE TABLE IF NOT EXISTS financial_rate_change_history (
+        id TEXT PRIMARY KEY,
+        kiosk_id TEXT NOT NULL,
+        modality TEXT NOT NULL CHECK (modality IN ('credito', 'debito', 'pix', 'dinheiro')),
+        previous_fee_percentage REAL NOT NULL CHECK (previous_fee_percentage >= 0 AND previous_fee_percentage <= 100),
+        new_fee_percentage REAL NOT NULL CHECK (new_fee_percentage >= 0 AND new_fee_percentage <= 100),
+        changed_by_operator_id TEXT,
+        changed_by_name TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_financial_rate_change_history_kiosk_created
+        ON financial_rate_change_history (kiosk_id, created_at DESC);
     `);
 
     // Migração incremental e idempotente de troca obrigatória de senha e versionamento de sessão em operator_accounts
@@ -5789,15 +5953,34 @@ export class SqliteOperationsStorage implements IOperationsStorage {
       );
 
       if (validatedPayment.entries.length > 0) {
+        const rateRows = this.db
+          .prepare('SELECT modality, fee_percentage FROM kiosk_payment_modality_rates WHERE kiosk_id = ?')
+          .all(kioskId) as Array<{ modality: string; fee_percentage: number }>;
+        const snapshotRates: Record<PosPaymentModality, number> = {
+          ...DEFAULT_PAYMENT_MODALITY_RATES,
+        };
+        for (const r of rateRows) {
+          if (isValidPosPaymentModality(r.modality)) {
+            const parsed = Number(r.fee_percentage);
+            if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 100) {
+              snapshotRates[r.modality] = Math.round(parsed * 100) / 100;
+            }
+          }
+        }
+
         const insertEntryStmt = this.db.prepare(`
           INSERT INTO comanda_payment_entries (
             id, receipt_id, daily_closing_id, kiosk_id, umbrella_number,
-            payment_method, amount, amount_cents, entry_order, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            payment_method, amount, amount_cents, entry_order,
+            fee_percentage, fee_amount, fee_amount_cents, net_amount, net_amount_cents,
+            payment_status, transaction_ref, customer_name, updated_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmado', ?, ?, ?, ?)
         `);
         validatedPayment.entries.forEach((entry, idx) => {
+          const feeCalc = calculatePaymentModalityFee(entry.amountCents, snapshotRates[entry.modality] ?? 0);
+          const entryId = `cpe_${now}_${umbrellaNumber}_${idx}_${crypto.randomUUID().slice(0, 8)}`;
           insertEntryStmt.run(
-            `cpe_${now}_${umbrellaNumber}_${idx}_${crypto.randomUUID().slice(0, 8)}`,
+            entryId,
             receiptId,
             closingId,
             kioskId,
@@ -5806,6 +5989,14 @@ export class SqliteOperationsStorage implements IOperationsStorage {
             entry.amount,
             entry.amountCents,
             idx,
+            feeCalc.feePercentage,
+            feeCalc.feeAmount,
+            feeCalc.feeCents,
+            feeCalc.netAmount,
+            feeCalc.netCents,
+            entryId,
+            umbrellaRow.customer_name || 'Cliente',
+            now,
             now
           );
         });
@@ -14438,6 +14629,380 @@ export class SqliteOperationsStorage implements IOperationsStorage {
         auditLogId: auditId,
       };
     });
+  }
+
+  // ==========================================================================
+  // MÓDULO FINANCEIRO COMPLETO (TAXAS, HISTÓRICO, RELATÓRIOS E STATUS)
+  // ==========================================================================
+
+  async getKioskPaymentRates(kioskId: string): Promise<KioskPaymentModalityRates> {
+    const rows = this.db
+      .prepare(
+        `SELECT modality, fee_percentage, updated_at, updated_by_name
+         FROM kiosk_payment_modality_rates
+         WHERE kiosk_id = ?`
+      )
+      .all(kioskId) as Array<{
+      modality: string;
+      fee_percentage: number;
+      updated_at: number;
+      updated_by_name: string | null;
+    }>;
+    const rates: KioskPaymentModalityRates = {
+      credito: 0,
+      debito: 0,
+      pix: 0,
+      dinheiro: 0,
+      updatedAt: null,
+      updatedByName: null,
+    };
+    let latestUpdatedAt = 0;
+    for (const row of rows) {
+      if (!isValidPosPaymentModality(row.modality)) continue;
+      const pct = Number(row.fee_percentage);
+      if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+        rates[row.modality] = Math.round(pct * 100) / 100;
+      }
+      const uAt = Number(row.updated_at || 0);
+      if (uAt >= latestUpdatedAt) {
+        latestUpdatedAt = uAt;
+        rates.updatedAt = uAt > 0 ? uAt : null;
+        rates.updatedByName = row.updated_by_name ? String(row.updated_by_name) : null;
+      }
+    }
+    return rates;
+  }
+
+  async getKioskPaymentRateHistory(
+    kioskId: string,
+    limit: number = 50
+  ): Promise<FinancialRateHistoryEntry[]> {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit || 50)));
+    const rows = this.db
+      .prepare(
+        `SELECT id, kiosk_id, modality, previous_fee_percentage, new_fee_percentage,
+                changed_by_operator_id, changed_by_name, created_at
+         FROM financial_rate_change_history
+         WHERE kiosk_id = ?
+         ORDER BY created_at DESC
+         LIMIT ?`
+      )
+      .all(kioskId, safeLimit) as Array<any>;
+    return rows
+      .filter((r) => isValidPosPaymentModality(r.modality))
+      .map((r) => ({
+        id: String(r.id),
+        kioskId: String(r.kiosk_id),
+        modality: r.modality as PosPaymentModality,
+        previousFeePercentage: Number(r.previous_fee_percentage || 0),
+        newFeePercentage: Number(r.new_fee_percentage || 0),
+        changedByOperatorId: r.changed_by_operator_id ? String(r.changed_by_operator_id) : null,
+        changedByName: r.changed_by_name ? String(r.changed_by_name) : null,
+        createdAt: Number(r.created_at || 0),
+      }));
+  }
+
+  async updateKioskPaymentRates(params: {
+    kioskId: string;
+    rates: { credito: number; debito: number; pix: number; dinheiro: number };
+    updatedByOperatorId?: string;
+    updatedByName?: string;
+    deviceId?: string;
+    clientIp?: string;
+  }): Promise<{ rates: KioskPaymentModalityRates; history: FinancialRateHistoryEntry[] }> {
+    const validated: Record<PosPaymentModality, number> = {
+      credito: 0,
+      debito: 0,
+      pix: 0,
+      dinheiro: 0,
+    };
+    for (const mod of POS_PAYMENT_MODALITIES) {
+      const check = validatePaymentFeePercentage((params.rates as any)?.[mod]);
+      if (!check.valid || check.value === null) {
+        throw new Error(`Taxa inválida para ${mod}: ${check.error || 'valor inválido.'}`);
+      }
+      validated[mod] = check.value;
+    }
+
+    const kioskExists = this.db.prepare('SELECT id FROM kiosks WHERE id = ?').get(params.kioskId);
+    if (!kioskExists) {
+      throw new Error('Quiosque não encontrado.');
+    }
+
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const existingRows = this.db
+        .prepare('SELECT modality, fee_percentage FROM kiosk_payment_modality_rates WHERE kiosk_id = ?')
+        .all(params.kioskId) as Array<{ modality: string; fee_percentage: number }>;
+      const prevMap = new Map<PosPaymentModality, number>();
+      for (const r of existingRows) {
+        if (isValidPosPaymentModality(r.modality)) {
+          prevMap.set(r.modality, Number(r.fee_percentage || 0));
+        }
+      }
+
+      const upsertStmt = this.db.prepare(`
+        INSERT INTO kiosk_payment_modality_rates (
+          kiosk_id, modality, fee_percentage, updated_by_operator_id, updated_by_name, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (kiosk_id, modality) DO UPDATE SET
+          fee_percentage = excluded.fee_percentage,
+          updated_by_operator_id = excluded.updated_by_operator_id,
+          updated_by_name = excluded.updated_by_name,
+          updated_at = excluded.updated_at
+      `);
+      const histStmt = this.db.prepare(`
+        INSERT INTO financial_rate_change_history (
+          id, kiosk_id, modality, previous_fee_percentage, new_fee_percentage,
+          changed_by_operator_id, changed_by_name, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      const changes: Array<{ modality: PosPaymentModality; from: number; to: number }> = [];
+      for (const mod of POS_PAYMENT_MODALITIES) {
+        const prev = prevMap.has(mod) ? prevMap.get(mod)! : 0;
+        const next = validated[mod];
+        upsertStmt.run(
+          params.kioskId,
+          mod,
+          next,
+          params.updatedByOperatorId || null,
+          params.updatedByName || 'Proprietário',
+          now,
+          now
+        );
+        if (!prevMap.has(mod) || Math.round(prev * 100) !== Math.round(next * 100)) {
+          changes.push({ modality: mod, from: prev, to: next });
+          histStmt.run(
+            `frh_${now}_${mod}_${crypto.randomUUID().slice(0, 8)}`,
+            params.kioskId,
+            mod,
+            prev,
+            next,
+            params.updatedByOperatorId || null,
+            params.updatedByName || 'Proprietário',
+            now
+          );
+        }
+      }
+
+      if (changes.length > 0) {
+        this.recordAuditLog({
+          kioskId: params.kioskId,
+          action: 'payment_modality_rates_updated',
+          performedById: params.updatedByOperatorId || 'proprietario',
+          performedByRole: 'proprietario',
+          deviceId: params.deviceId,
+          clientIp: params.clientIp,
+          details: JSON.stringify({
+            updatedByName: params.updatedByName || 'Proprietário',
+            changes,
+            rates: validated,
+          }),
+        });
+      }
+
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+
+    const [rates, history] = await Promise.all([
+      this.getKioskPaymentRates(params.kioskId),
+      this.getKioskPaymentRateHistory(params.kioskId, 50),
+    ]);
+    return { rates, history };
+  }
+
+  async getKioskFinancialReport(params: {
+    kioskId: string;
+    periodPreset?: FinancialPeriodPreset | string | null;
+    startDate?: string | null;
+    endDate?: string | null;
+    modality?: PosPaymentModality | null;
+    status?: PaymentEntryStatus | null;
+    search?: string | null;
+    limit?: number;
+  }): Promise<FinancialReportSummary> {
+    const nowMs = Date.now();
+    const range = resolveFinancialDateRange({
+      preset: params.periodPreset,
+      startDate: params.startDate,
+      endDate: params.endDate,
+      nowMs,
+    });
+
+    const kioskRow = this.db
+      .prepare('SELECT id, name FROM kiosks WHERE id = ?')
+      .get(params.kioskId) as { id: string; name: string } | undefined;
+    if (!kioskRow) {
+      throw new Error('Quiosque não encontrado.');
+    }
+
+    const rates = await this.getKioskPaymentRates(params.kioskId);
+    const selectSql = `
+      SELECT
+        e.id, e.receipt_id, e.daily_closing_id, e.kiosk_id, e.umbrella_number,
+        COALESCE(e.customer_name, r.customer_name) AS customer_name,
+        e.payment_method, e.amount, e.amount_cents, e.entry_order,
+        e.fee_percentage, e.fee_amount, e.fee_amount_cents,
+        e.net_amount, e.net_amount_cents, e.payment_status, e.transaction_ref,
+        e.status_updated_at, e.status_updated_by, e.status_reason, e.created_at,
+        r.subtotal AS receipt_subtotal,
+        r.tip_included AS receipt_tip_included,
+        r.tip_amount AS receipt_tip_amount,
+        r.total_amount AS receipt_total_amount,
+        r.payment_method AS receipt_payment_method,
+        r.closed_by_attendant_name
+      FROM comanda_payment_entries e
+      LEFT JOIN closed_comanda_receipts r ON r.id = e.receipt_id AND r.kiosk_id = e.kiosk_id
+      WHERE e.kiosk_id = ? AND e.created_at >= ? AND e.created_at <= ?
+      ORDER BY e.created_at DESC, e.entry_order ASC
+    `;
+
+    const currentRows = this.db
+      .prepare(selectSql)
+      .all(params.kioskId, range.startMs, range.endMs) as unknown as RawFinancialPaymentRow[];
+    const prevRows = this.db
+      .prepare(selectSql)
+      .all(params.kioskId, range.previousStartMs, range.previousEndMs) as unknown as RawFinancialPaymentRow[];
+
+    return buildFinancialReportFromRows({
+      kioskId: params.kioskId,
+      kioskName: String(kioskRow.name || params.kioskId),
+      rates,
+      periodPreset: range.preset,
+      startDate: range.startDate,
+      endDate: range.endDate,
+      modalityFilter: params.modality || null,
+      statusFilter: params.status || null,
+      search: params.search || null,
+      currentPeriodRows: currentRows,
+      previousPeriodRows: prevRows,
+      nowMs,
+      limit: params.limit,
+    });
+  }
+
+  async getKioskFinancialTransactionById(
+    kioskId: string,
+    entryId: string
+  ): Promise<FinancialTransactionEntry | null> {
+    const row = this.db
+      .prepare(
+        `SELECT
+          e.id, e.receipt_id, e.daily_closing_id, e.kiosk_id, e.umbrella_number,
+          COALESCE(e.customer_name, r.customer_name) AS customer_name,
+          e.payment_method, e.amount, e.amount_cents, e.entry_order,
+          e.fee_percentage, e.fee_amount, e.fee_amount_cents,
+          e.net_amount, e.net_amount_cents, e.payment_status, e.transaction_ref,
+          e.status_updated_at, e.status_updated_by, e.status_reason, e.created_at,
+          r.subtotal AS receipt_subtotal,
+          r.tip_included AS receipt_tip_included,
+          r.tip_amount AS receipt_tip_amount,
+          r.total_amount AS receipt_total_amount,
+          r.payment_method AS receipt_payment_method,
+          r.closed_by_attendant_name
+        FROM comanda_payment_entries e
+        LEFT JOIN closed_comanda_receipts r ON r.id = e.receipt_id AND r.kiosk_id = e.kiosk_id
+        WHERE e.kiosk_id = ? AND e.id = ?
+        LIMIT 1`
+      )
+      .get(kioskId, entryId) as RawFinancialPaymentRow | undefined;
+    if (!row) return null;
+    return normalizeRawFinancialRow(row);
+  }
+
+  async updateFinancialTransactionStatus(params: {
+    kioskId: string;
+    entryId: string;
+    newStatus: PaymentEntryStatus;
+    reason?: string | null;
+    updatedByOperatorId?: string;
+    updatedByName?: string;
+    deviceId?: string;
+    clientIp?: string;
+  }): Promise<FinancialTransactionEntry> {
+    if (!isValidPaymentEntryStatus(params.newStatus)) {
+      throw new Error('Status de pagamento inválido.');
+    }
+    const cleanReason = String(params.reason || '').trim().slice(0, 300) || null;
+    const now = Date.now();
+
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const row = this.db
+        .prepare('SELECT * FROM comanda_payment_entries WHERE kiosk_id = ? AND id = ?')
+        .get(params.kioskId, params.entryId) as any;
+      if (!row) {
+        throw new Error('Registro de pagamento não encontrado neste quiosque.');
+      }
+      const currentStatusRaw = String(row.payment_status || 'confirmado').trim();
+      const currentStatus: PaymentEntryStatus = isValidPaymentEntryStatus(currentStatusRaw)
+        ? currentStatusRaw
+        : 'confirmado';
+
+      if (currentStatus !== params.newStatus) {
+        const allowed = ALLOWED_PAYMENT_STATUS_TRANSITIONS[currentStatus] || [];
+        if (!allowed.includes(params.newStatus)) {
+          throw new Error(
+            `Transição de status não permitida: "${currentStatus}" → "${params.newStatus}".`
+          );
+        }
+
+        this.db
+          .prepare(
+            `UPDATE comanda_payment_entries
+             SET payment_status = ?,
+                 status_updated_at = ?,
+                 status_updated_by = ?,
+                 status_reason = ?,
+                 updated_at = ?
+             WHERE kiosk_id = ? AND id = ?`
+          )
+          .run(
+            params.newStatus,
+            now,
+            params.updatedByName || 'Proprietário',
+            cleanReason,
+            now,
+            params.kioskId,
+            params.entryId
+          );
+
+        this.recordAuditLog({
+          kioskId: params.kioskId,
+          action: 'financial_payment_status_updated',
+          performedById: params.updatedByOperatorId || 'proprietario',
+          performedByRole: 'proprietario',
+          deviceId: params.deviceId,
+          clientIp: params.clientIp,
+          details: JSON.stringify({
+            entryId: params.entryId,
+            receiptId: row.receipt_id,
+            umbrellaNumber: row.umbrella_number,
+            modality: row.payment_method,
+            amount: Number(row.amount),
+            previousStatus: currentStatus,
+            newStatus: params.newStatus,
+            reason: cleanReason,
+            updatedByName: params.updatedByName || 'Proprietário',
+          }),
+        });
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+
+    const updated = await this.getKioskFinancialTransactionById(params.kioskId, params.entryId);
+    if (!updated) {
+      throw new Error('Falha ao carregar registro financeiro atualizado.');
+    }
+    return updated;
   }
 
   async close(): Promise<void> {

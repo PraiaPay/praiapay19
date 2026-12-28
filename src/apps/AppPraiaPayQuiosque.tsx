@@ -52,8 +52,8 @@ interface AppPraiaPayQuiosqueProps {
       posAmountReceived: number;
       subtotal: number;
       posReconciled: boolean;
-      paymentEntries?: Array<{ modality: 'credito' | 'debito' | 'pix'; amount: number }>;
-      paymentMethod?: 'credito' | 'debito' | 'pix' | 'misto';
+      paymentEntries?: Array<{ modality: 'credito' | 'debito' | 'pix' | 'dinheiro'; amount: number }>;
+      paymentMethod?: 'credito' | 'debito' | 'pix' | 'dinheiro' | 'misto';
     }
   ) => Promise<void> | void;
   onToggleAttendantAvailability?: (kioskId: string, attendantId: string) => void;

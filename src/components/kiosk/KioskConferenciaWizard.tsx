@@ -10,6 +10,7 @@ import {
   Plus,
   Pencil,
   Trash2,
+  Banknote,
 } from 'lucide-react';
 import {
   KioskProfile,
@@ -62,6 +63,7 @@ const MODALITY_OPTIONS: Array<{ value: PosPaymentModality; label: string }> = [
   { value: 'credito', label: 'Crédito' },
   { value: 'debito', label: 'Débito' },
   { value: 'pix', label: 'Pix' },
+  { value: 'dinheiro', label: 'Dinheiro' },
 ];
 
 function formatBrl(value: number): string {
@@ -144,7 +146,7 @@ export const KioskConferenciaWizard: React.FC<KioskConferenciaWizardProps> = ({
 
   const handleSaveEntry = () => {
     if (!selectedModality) {
-      setDraftError('Selecione a modalidade utilizada na maquininha (Crédito, Débito ou Pix).');
+      setDraftError('Selecione a modalidade de pagamento (Crédito, Débito, Pix ou Dinheiro).');
       return;
     }
 
@@ -347,17 +349,18 @@ export const KioskConferenciaWizard: React.FC<KioskConferenciaWizardProps> = ({
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <label className="text-xs font-black text-slate-900 flex items-center gap-1.5">
                   <CreditCard className="w-4 h-4 text-sky-700 shrink-0" />
-                  <span>Modalidade na Maquininha:</span>
+                  <span>Forma de Pagamento:</span>
                 </label>
                 <span className="text-xs text-slate-800 font-bold shrink-0">
                   Total devido: R$ {formatBrl(expectedTotalDue)}
                 </span>
               </div>
 
-              {/* Seleção explícita sem pré-seleção */}
-              <div className="grid grid-cols-3 gap-2">
+              {/* Seleção explícita sem pré-seleção (4 modalidades independentes) */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 {MODALITY_OPTIONS.map((opt) => {
                   const isSelected = selectedModality === opt.value;
+                  const isCash = opt.value === 'dinheiro';
                   return (
                     <button
                       key={opt.value}
@@ -368,17 +371,34 @@ export const KioskConferenciaWizard: React.FC<KioskConferenciaWizardProps> = ({
                         setSelectedModality(opt.value);
                         if (draftError) setDraftError(null);
                       }}
-                      className={`min-h-[44px] py-2 px-2 rounded-xl text-xs font-bold border-2 transition-all cursor-pointer ${
+                      className={`min-h-[44px] py-2 px-2 rounded-xl text-xs font-bold border-2 transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
                         isSelected
-                          ? 'bg-sky-700 text-white border-sky-800 shadow-xs'
+                          ? isCash
+                            ? 'bg-emerald-700 text-white border-emerald-800 shadow-xs'
+                            : 'bg-sky-700 text-white border-sky-800 shadow-xs'
+                          : isCash
+                          ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-950 border-emerald-300'
                           : 'bg-slate-100 hover:bg-slate-200 text-slate-900 border-slate-300'
                       }`}
                     >
-                      {opt.label}
+                      {isCash && <Banknote className="w-4 h-4 shrink-0" />}
+                      <span>{opt.label}</span>
                     </button>
                   );
                 })}
               </div>
+
+              {selectedModality === 'dinheiro' && (
+                <div
+                  data-testid="pos-cash-modality-note"
+                  className="p-2 bg-emerald-50 border border-emerald-300 rounded-xl text-[11px] font-semibold text-emerald-950 flex items-center gap-1.5"
+                >
+                  <Banknote className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                  <span>
+                    Pagamento em espécie registrado diretamente como <strong>Dinheiro</strong> — sem gerar cobrança de Pix ou cartão.
+                  </span>
+                </div>
+              )}
 
               {/* Campo de valor da modalidade (sem valor pré-preenchido) */}
               <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
@@ -615,7 +635,7 @@ export const KioskConferenciaWizard: React.FC<KioskConferenciaWizardProps> = ({
 
               <div className="p-2.5 rounded-xl bg-slate-100 border border-slate-300 space-y-1.5">
                 <span className="text-xs font-black uppercase text-slate-700 block">
-                  Detalhamento na Maquininha
+                  Detalhamento do Pagamento
                 </span>
                 {entries.map((entry) => (
                   <div key={entry.id} className="flex justify-between text-xs text-slate-900">
@@ -626,7 +646,7 @@ export const KioskConferenciaWizard: React.FC<KioskConferenciaWizardProps> = ({
               </div>
 
               <div className="flex justify-between text-slate-800 text-xs font-medium">
-                <span>Valor Recebido na Maquininha:</span>
+                <span>Valor Total Recebido:</span>
                 <span className="font-mono font-black text-slate-950">
                   R$ {formatBrl(totalInformed)}
                 </span>

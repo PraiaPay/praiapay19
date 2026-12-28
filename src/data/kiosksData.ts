@@ -123,11 +123,161 @@ export interface AttendantCallEntry {
   closedAt?: number | null;
 }
 
-export type PosPaymentModality = 'credito' | 'debito' | 'pix';
+export type PosPaymentModality = 'credito' | 'debito' | 'pix' | 'dinheiro';
+
+export type PaymentEntryStatus = 'confirmado' | 'pendente' | 'cancelado' | 'estornado';
+
+export type FinancialPeriodPreset =
+  | 'hoje'
+  | 'ontem'
+  | 'ultimos_7_dias'
+  | 'ultimos_30_dias'
+  | 'este_mes'
+  | 'mes_anterior'
+  | 'personalizado';
 
 export interface PosPaymentEntry {
   modality: PosPaymentModality;
   amount: number;
+}
+
+export interface KioskPaymentModalityRates {
+  credito: number;
+  debito: number;
+  pix: number;
+  dinheiro: number;
+  updatedAt?: number | null;
+  updatedByName?: string | null;
+}
+
+export interface FinancialRateHistoryEntry {
+  id: string;
+  kioskId: string;
+  modality: PosPaymentModality;
+  previousFeePercentage: number;
+  newFeePercentage: number;
+  changedByOperatorId?: string | null;
+  changedByName?: string | null;
+  createdAt: number;
+}
+
+export interface FinancialTransactionEntry {
+  id: string;
+  receiptId: string;
+  dailyClosingId?: string | null;
+  kioskId: string;
+  umbrellaNumber: number;
+  customerName?: string | null;
+  modality: PosPaymentModality;
+  grossAmount: number;
+  grossAmountCents: number;
+  feePercentage: number;
+  feeAmount: number;
+  feeAmountCents: number;
+  netAmount: number;
+  netAmountCents: number;
+  status: PaymentEntryStatus;
+  transactionRef?: string | null;
+  entryOrder: number;
+  receiptSubtotal?: number;
+  receiptTipIncluded?: boolean;
+  receiptTipAmount?: number;
+  receiptTotalAmount?: number;
+  receiptPaymentMethod?: string | null;
+  closedByAttendantName?: string | null;
+  statusUpdatedAt?: number | null;
+  statusUpdatedBy?: string | null;
+  statusReason?: string | null;
+  createdAt: number;
+}
+
+export interface FinancialModalityBreakdown {
+  modality: PosPaymentModality;
+  label: string;
+  confirmedCount: number;
+  grossAmount: number;
+  feeAmount: number;
+  netAmount: number;
+  sharePercent: number;
+  averageFeePercentage: number;
+  configuredFeePercentage: number;
+  pendingCount: number;
+  pendingAmount: number;
+  cancelledCount: number;
+  cancelledAmount: number;
+  refundedCount: number;
+  refundedAmount: number;
+}
+
+export interface FinancialDailySeriesPoint {
+  date: string; // YYYY-MM-DD
+  grossAmount: number;
+  feeAmount: number;
+  netAmount: number;
+  transactionsCount: number;
+  creditoAmount: number;
+  debitoAmount: number;
+  pixAmount: number;
+  dinheiroAmount: number;
+}
+
+export interface FinancialStatusSummary {
+  status: PaymentEntryStatus;
+  count: number;
+  grossAmount: number;
+  feeAmount: number;
+  netAmount: number;
+}
+
+export interface FinancialPeriodComparison {
+  previousStartDate: string;
+  previousEndDate: string;
+  previousGrossAmount: number;
+  previousFeeAmount: number;
+  previousNetAmount: number;
+  previousTransactionsCount: number;
+  previousAverageTicket: number;
+  grossChangePercent: number | null;
+  netChangePercent: number | null;
+  transactionsChangePercent: number | null;
+  ticketChangePercent: number | null;
+}
+
+export interface FinancialReportSummary {
+  kioskId: string;
+  kioskName: string;
+  periodPreset: FinancialPeriodPreset;
+  startDate: string;
+  endDate: string;
+  generatedAt: number;
+  filters: {
+    modality?: PosPaymentModality | null;
+    status?: PaymentEntryStatus | null;
+    search?: string | null;
+  };
+  totals: {
+    grossRevenue: number;
+    estimatedFees: number;
+    estimatedNetRevenue: number;
+    transactionsCount: number;
+    averageTicket: number;
+    pendingCount: number;
+    pendingAmount: number;
+    cancelledCount: number;
+    cancelledAmount: number;
+    refundedCount: number;
+    refundedAmount: number;
+    platformCommissionNote: string;
+    serviceFeeNote: string;
+  };
+  rates: KioskPaymentModalityRates;
+  byModality: FinancialModalityBreakdown[];
+  byStatus: FinancialStatusSummary[];
+  comparison: FinancialPeriodComparison;
+  dailySeries: FinancialDailySeriesPoint[];
+  transactions: FinancialTransactionEntry[];
+  totalTransactionsMatching: number;
+  legacyUnclassifiedCount: number;
 }
 
 export interface BillClosingRequest {

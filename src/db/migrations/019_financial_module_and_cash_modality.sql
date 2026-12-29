@@ -27,11 +27,14 @@
 --   * Se o job usar `DATABASE_URL`, `INSTANCE_CONNECTION_NAME` + `DB_USER` ou
 --     `DB_HOST` + `DB_USER`, o CLI usa `credentialScope = 'standard'`; se essa
 --     credencial for `praiapay_app`, a migração 019 será corretamente bloqueada.
--- - Estratégia recomendada (operação separada com autorização explícita):
+-- - Estratégia recomendada de privilégios mínimos (operação separada autorizada):
 --   * Manter o runtime HTTP exclusivamente com `praiapay_app` (menor privilégio).
---   * Executar o Cloud Run Job de migrações com credencial administrativa dedicada
---     (ex.: `praiapay_migrator`, `LOGIN NOSUPERUSER NOCREATEDB CREATEROLE`, com
---     ownership ou `WITH GRANT OPTION` em `CREATE ON SCHEMA public`).
+--   * Pré-criar `praiapay_audit_owner` como DBA (`postgres`/`cloudsqlsuperuser`) e
+--     conceder apenas `ADMIN OPTION` (com `INHERIT FALSE, SET FALSE`) ao migrador
+--     IAM `praiapay-migrator@gen-lang-client-0181329874.iam` — assim o migrador NÃO
+--     precisa de `SUPERUSER` nem de `CREATEROLE` permanente.
+--   * Conceder `CREATE` (e `WITH GRANT OPTION` apenas para a janela da migração) no
+--     schema `public`, revogando ao término.
 --   * Pré-requisito separado para `praiapay_app` (NÃO executado por esta migração):
 --       ALTER ROLE praiapay_app NOCREATEROLE NOCREATEDB;
 --     (Obrigatório em PostgreSQL <= 15, onde `CREATEROLE` permite alterar
@@ -1675,9 +1678,11 @@ DECLARE
   v_trg RECORD;
   v_had_set_priv BOOLEAN := false;
   v_had_inherit_priv BOOLEAN := false;
+  v_had_self_grant BOOLEAN := false;
   v_granted_temp_membership BOOLEAN := false;
   v_granted_temp_create BOOLEAN := false;
   v_has_direct_create BOOLEAN := false;
+  v_create_grantors TEXT;
   v_app_role_oid OID;
   v_app_is_super BOOLEAN := false;
   v_app_can_create_role BOOLEAN := false;
@@ -1888,6 +1893,15 @@ BEGIN
           'O usuário migrador (%) não possui ADMIN OPTION sobre praiapay_audit_owner nem SUPERUSER para administrar a função, triggers e permissões de public.financial_rate_change_history.',
           current_user;
       END IF;
+
+      SELECT EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_auth_members am
+        WHERE am.roleid = v_audit_role_oid
+          AND am.member = v_migrator_oid
+          AND am.grantor = v_migrator_oid
+      )
+        INTO v_had_self_grant;
 
       IF v_server_version_num >= 160000 THEN
         EXECUTE format(
@@ -2156,23 +2170,63 @@ BEGIN
       INTO v_has_direct_create;
 
     IF v_has_direct_create THEN
+      SELECT string_agg(DISTINCT COALESCE(gr.rolname, acl.grantor::TEXT), ', ' ORDER BY COALESCE(gr.rolname, acl.grantor::TEXT))
+        INTO v_create_grantors
+      FROM pg_catalog.pg_namespace n
+      CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) acl
+      LEFT JOIN pg_catalog.pg_roles gr ON gr.oid = acl.grantor
+      WHERE n.nspname = 'public'
+        AND acl.grantee = v_audit_role_oid
+        AND acl.privilege_type = 'CREATE';
+
       RAISE EXCEPTION
-        'Falha ao revogar privilégio direto CREATE no schema public de praiapay_audit_owner.';
+        'Falha ao revogar privilégio direto CREATE no schema public de praiapay_audit_owner (grantor=%). Se foi concedido por outra role (ex.: postgres), revogue manualmente com aquela role antes de reexecutar.',
+        COALESCE(v_create_grantors, 'desconhecido');
     END IF;
 
-    -- Revoga opções temporárias INHERIT/SET do migrador não-superusuário (preserva ADMIN OPTION do criador)
+    -- Revoga membership/opções temporárias do migrador não-superusuário sem deixar linhas residuais em pg_auth_members
     IF v_granted_temp_membership THEN
       IF v_server_version_num >= 160000 THEN
-        IF NOT v_had_inherit_priv THEN
-          EXECUTE format('REVOKE INHERIT OPTION FOR praiapay_audit_owner FROM %I', current_user);
-        END IF;
-        IF NOT v_had_set_priv THEN
-          EXECUTE format('REVOKE SET OPTION FOR praiapay_audit_owner FROM %I', current_user);
+        IF NOT v_had_inherit_priv AND NOT v_had_set_priv AND NOT v_had_self_grant THEN
+          EXECUTE format('REVOKE praiapay_audit_owner FROM %I', current_user);
+        ELSE
+          IF NOT v_had_inherit_priv THEN
+            EXECUTE format('REVOKE INHERIT OPTION FOR praiapay_audit_owner FROM %I', current_user);
+          END IF;
+          IF NOT v_had_set_priv THEN
+            EXECUTE format('REVOKE SET OPTION FOR praiapay_audit_owner FROM %I', current_user);
+          END IF;
         END IF;
       ELSE
         EXECUTE format('REVOKE praiapay_audit_owner FROM %I', current_user);
       END IF;
       v_granted_temp_membership := false;
+
+      -- Confirma explicitamente que INHERIT/SET retornaram exatamente ao estado anterior
+      IF pg_catalog.pg_has_role(current_user, 'praiapay_audit_owner', 'USAGE') IS DISTINCT FROM v_had_inherit_priv
+         OR pg_catalog.pg_has_role(current_user, 'praiapay_audit_owner', 'SET') IS DISTINCT FROM v_had_set_priv
+      THEN
+        RAISE EXCEPTION
+          'Falha ao restaurar privilégios temporários INHERIT/SET de % sobre praiapay_audit_owner (esperado inherit=%, set=%).',
+          current_user, v_had_inherit_priv, v_had_set_priv;
+      END IF;
+
+      IF v_server_version_num >= 160000
+         AND NOT v_had_inherit_priv
+         AND NOT v_had_set_priv
+         AND NOT v_had_self_grant
+         AND EXISTS (
+           SELECT 1
+           FROM pg_catalog.pg_auth_members am
+           WHERE am.roleid = v_audit_role_oid
+             AND am.member = v_migrator_oid
+             AND am.grantor = v_migrator_oid
+         )
+      THEN
+        RAISE EXCEPTION
+          'Falha ao remover vínculo temporário residual (grantor=%) de % em praiapay_audit_owner.',
+          current_user, current_user;
+      END IF;
     END IF;
   EXCEPTION
     WHEN OTHERS THEN
@@ -2186,11 +2240,15 @@ BEGIN
       IF v_granted_temp_membership THEN
         BEGIN
           IF v_server_version_num >= 160000 THEN
-            IF NOT v_had_inherit_priv THEN
-              EXECUTE format('REVOKE INHERIT OPTION FOR praiapay_audit_owner FROM %I', current_user);
-            END IF;
-            IF NOT v_had_set_priv THEN
-              EXECUTE format('REVOKE SET OPTION FOR praiapay_audit_owner FROM %I', current_user);
+            IF NOT v_had_inherit_priv AND NOT v_had_set_priv AND NOT v_had_self_grant THEN
+              EXECUTE format('REVOKE praiapay_audit_owner FROM %I', current_user);
+            ELSE
+              IF NOT v_had_inherit_priv THEN
+                EXECUTE format('REVOKE INHERIT OPTION FOR praiapay_audit_owner FROM %I', current_user);
+              END IF;
+              IF NOT v_had_set_priv THEN
+                EXECUTE format('REVOKE SET OPTION FOR praiapay_audit_owner FROM %I', current_user);
+              END IF;
             END IF;
           ELSE
             EXECUTE format('REVOKE praiapay_audit_owner FROM %I', current_user);

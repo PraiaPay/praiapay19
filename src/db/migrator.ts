@@ -52,8 +52,15 @@ export interface MigrationResult {
 }
 
 export async function ensureMigrationsTable(client: pg.PoolClient | pg.Pool): Promise<void> {
+  const regCheck = await client.query(
+    "SELECT pg_catalog.to_regclass('public.schema_migrations') AS table_reg"
+  );
+  if (regCheck.rows[0]?.table_reg) {
+    return;
+  }
+
   await client.query(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
+    CREATE TABLE IF NOT EXISTS public.schema_migrations (
       version VARCHAR(64) PRIMARY KEY,
       applied_at BIGINT NOT NULL,
       description TEXT

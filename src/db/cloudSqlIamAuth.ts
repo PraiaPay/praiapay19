@@ -30,7 +30,14 @@ export interface IamTokenResult {
   expiresAtMs?: number;
 }
 
-export type IamTokenFetcher = (scopes: readonly string[]) => Promise<IamTokenResult>;
+export interface IamTokenFetchOptions {
+  forceRefresh?: boolean;
+}
+
+export type IamTokenFetcher = (
+  scopes: readonly string[],
+  options?: IamTokenFetchOptions
+) => Promise<IamTokenResult>;
 
 export interface IamTokenProviderOptions {
   fetcher?: IamTokenFetcher;
@@ -94,7 +101,10 @@ export function redactSensitiveMigrationOutput(message: string): string {
   return maskDatabaseUrl(message)
     .replace(/ya29\.[A-Za-z0-9._-]+/g, 'ya29.[REDACTED]')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-    .replace(/((?:access_token|password|pwd|token)\s*[:=]\s*)['"]?[^\s'",;&}]+['"]?/gi, '$1[REDACTED]');
+    .replace(
+      /((?:access_token|refresh_token|id_token|client_secret|private_key|password|pwd|token)\s*[:=]\s*)['"]?[^\s'",;&}]+['"]?/gi,
+      '$1[REDACTED]'
+    );
 }
 
 /**
@@ -350,8 +360,14 @@ export function resolveCloudSqlProxyEndpoint(
 export function createGoogleAdcTokenFetcher(): IamTokenFetcher {
   let authInstance: GoogleAuth | null = null;
 
-  return async (scopes: readonly string[]): Promise<IamTokenResult> => {
+  return async (
+    scopes: readonly string[],
+    options?: IamTokenFetchOptions
+  ): Promise<IamTokenResult> => {
     try {
+      if (options?.forceRefresh) {
+        authInstance = null;
+      }
       if (!authInstance) {
         authInstance = new GoogleAuth({
           scopes: [...scopes],
@@ -415,6 +431,7 @@ export class CloudSqlIamTokenProvider {
   private expiresAtMs: number | null = null;
   private inFlight: Promise<string> | null = null;
   private fetchCount = 0;
+  private forceRefreshNext = false;
 
   constructor(options: IamTokenProviderOptions = {}) {
     this.fetcher = options.fetcher ?? createGoogleAdcTokenFetcher();
@@ -438,10 +455,13 @@ export class CloudSqlIamTokenProvider {
       return this.inFlight;
     }
 
+    const forceRefresh = this.forceRefreshNext;
+    this.forceRefreshNext = false;
+
     this.inFlight = (async () => {
       try {
         this.fetchCount += 1;
-        const result = await this.fetcher(this.scopes);
+        const result = await this.fetcher(this.scopes, { forceRefresh });
         const token = typeof result?.token === 'string' ? result.token.trim() : '';
 
         if (!token || /[\s\0]/.test(token)) {
@@ -473,11 +493,13 @@ export class CloudSqlIamTokenProvider {
   }
 
   /**
-   * Descarta imediatamente o token mantido em memória (ex.: erro 28P01/28000 ou encerramento do CLI).
+   * Descarta imediatamente o token mantido em memória (ex.: erro 28P01/28000 ou encerramento do CLI)
+   * e sinaliza renovação forçada no próximo acesso ao provedor ADC.
    */
   invalidate(): void {
     this.cachedToken = null;
     this.expiresAtMs = null;
+    this.forceRefreshNext = true;
   }
 
   /**

@@ -1211,7 +1211,14 @@ export function calculatePaymentModalityFee(
   const safePct = Number.isFinite(feePercentage)
     ? Math.max(0, Math.min(100, Math.round(feePercentage * 100) / 100))
     : 0;
-  const feeCents = Math.min(safeGrossCents, Math.round(safeGrossCents * (safePct / 100)));
+  // Aritmética decimal exata em basis points (0..10000) com arredondamento half-up,
+  // idêntica ao PostgreSQL ROUND((amount_cents::NUMERIC * fee_percentage) / 100.0, 0).
+  // Elimina desvios binários IEEE-754 (ex.: R$ 1,25 * 2,80% = 3,5 centavos -> 4 centavos).
+  const feeBasisPoints = Math.round(safePct * 100);
+  const feeCentsRaw = Number(
+    (BigInt(safeGrossCents) * BigInt(feeBasisPoints) + 5000n) / 10000n
+  );
+  const feeCents = Math.min(safeGrossCents, feeCentsRaw);
   const netCents = Math.max(0, safeGrossCents - feeCents);
   return {
     feePercentage: safePct,

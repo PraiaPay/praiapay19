@@ -200,7 +200,7 @@ function ChangeBadge({ value }: { value: number | null }) {
   const isNegative = value < 0;
   return (
     <span
-      className={`inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-md ${
+      className={`inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-md tabular-nums whitespace-nowrap shrink-0 ${
         isPositive
           ? 'bg-emerald-100 text-emerald-900'
           : isNegative
@@ -208,8 +208,8 @@ function ChangeBadge({ value }: { value: number | null }) {
           : 'bg-slate-200 text-slate-700'
       }`}
     >
-      {isPositive && <TrendingUp className="w-3 h-3" />}
-      {isNegative && <TrendingDown className="w-3 h-3" />}
+      {isPositive && <TrendingUp className="w-3 h-3 shrink-0" />}
+      {isNegative && <TrendingDown className="w-3 h-3 shrink-0" />}
       {isPositive ? '+' : ''}
       {value.toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%
     </span>
@@ -251,25 +251,27 @@ const RevenueEvolutionChart: React.FC<{ data: FinancialDailySeriesPoint[] }> = (
   const labelStep = Math.max(1, Math.ceil(visibleData.length / 8));
 
   return (
-    <div className="w-full space-y-2">
-      <div className="flex items-center justify-between gap-2 text-[10px] font-bold text-slate-600 flex-wrap">
-        <div className="flex items-center gap-3">
-          <span className="flex items-center gap-1">
-            <span className="w-2.5 h-2.5 rounded-xs bg-sky-600 inline-block" />
+    <div className="w-full min-w-0 space-y-2.5">
+      <div className="flex items-center justify-between gap-x-3 gap-y-1 text-[11px] font-semibold text-slate-600 flex-wrap">
+        <div className="flex items-center flex-wrap gap-x-3 gap-y-1">
+          <span className="flex items-center gap-1.5 whitespace-nowrap">
+            <span className="w-2.5 h-2.5 rounded-xs bg-sky-600 inline-block shrink-0" />
             Bruto
           </span>
-          <span className="flex items-center gap-1">
-            <span className="w-2.5 h-2.5 rounded-xs bg-emerald-600 inline-block" />
+          <span className="flex items-center gap-1.5 whitespace-nowrap">
+            <span className="w-2.5 h-2.5 rounded-xs bg-emerald-600 inline-block shrink-0" />
             Líquido estimado
           </span>
         </div>
-        <span className="font-mono text-slate-500">Topo: {formatBrl(maxGross)}</span>
+        <span className="font-mono tabular-nums text-slate-500 whitespace-nowrap">
+          Topo: {formatBrl(maxGross)}
+        </span>
       </div>
 
       <div className="w-full overflow-x-auto no-scrollbar">
         <svg
           viewBox={`0 0 ${chartW} ${chartH + 26}`}
-          className="w-full min-w-[280px] h-44"
+          className="w-full min-w-[260px] h-44 block"
           role="img"
           aria-label="Evolução diária do faturamento bruto e líquido estimado"
         >
@@ -366,7 +368,7 @@ const ModalityShareDonut: React.FC<{ items: FinancialModalityBreakdown[]; totalG
     });
 
   return (
-    <div className="flex flex-col sm:flex-row items-center gap-4">
+    <div className="flex flex-col @lg:flex-row items-center gap-4 min-w-0">
       <div className="relative w-32 h-32 shrink-0 flex items-center justify-center">
         <svg viewBox="0 0 140 140" className="w-full h-full -rotate-90" role="img" aria-label="Participação por modalidade">
           <circle
@@ -393,30 +395,30 @@ const ModalityShareDonut: React.FC<{ items: FinancialModalityBreakdown[]; totalG
             </circle>
           ))}
         </svg>
-        <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none px-2">
-          <span className="text-[9px] font-bold uppercase text-slate-500">Bruto</span>
-          <span className="text-[11px] font-black font-mono text-slate-900 leading-tight">
-            {totalGross > 0 ? formatBrl(totalGross).replace('R$ ', 'R$') : 'R$ 0,00'}
+        <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none px-3">
+          <span className="text-[10px] font-semibold text-slate-500 leading-none mb-0.5">Bruto</span>
+          <span className="text-[11px] font-black font-mono tabular-nums text-slate-900 leading-tight break-words max-w-full">
+            {totalGross > 0 ? formatBrl(totalGross) : 'R$ 0,00'}
           </span>
         </div>
       </div>
 
-      <div className="flex-1 w-full space-y-2">
+      <div className="flex-1 w-full min-w-0 space-y-2.5">
         {items.map((item) => {
           const meta = MODALITY_META[item.modality];
           return (
-            <div key={item.modality} className="space-y-0.5">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="flex items-center gap-1.5 font-bold text-slate-800">
+            <div key={item.modality} className="space-y-1 min-w-0">
+              <div className="flex items-baseline justify-between flex-wrap gap-x-2 gap-y-0.5 text-xs min-w-0">
+                <span className="flex items-center gap-1.5 font-bold text-slate-800 min-w-0">
                   <span
                     className="w-2.5 h-2.5 rounded-full shrink-0"
                     style={{ backgroundColor: meta.colorHex }}
                   />
-                  {item.label}
+                  <span className="break-words">{item.label}</span>
                 </span>
-                <span className="font-mono font-bold text-slate-900">
+                <span className="font-mono tabular-nums font-bold text-slate-900 whitespace-nowrap">
                   {formatBrl(item.grossAmount)}{' '}
-                  <span className="text-slate-500 font-semibold">
+                  <span className="text-slate-500 font-semibold text-[11px]">
                     ({item.sharePercent.toFixed(1).replace('.', ',')}%)
                   </span>
                 </span>
@@ -675,9 +677,12 @@ export const KioskFinanceiroScreen: React.FC<KioskFinanceiroScreenProps> = ({
   }
 
   return (
-    <div data-testid="kiosk-financeiro-module" className="w-full space-y-3 pb-4 text-slate-900">
+    <div
+      data-testid="kiosk-financeiro-module"
+      className="@container w-full min-w-0 space-y-3.5 pb-6 text-slate-900 overflow-x-hidden"
+    >
       {/* Navegação interna das seções do Financeiro */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-1.5 grid grid-cols-2 sm:grid-cols-4 gap-1 shadow-2xs">
+      <div className="bg-white rounded-2xl border border-slate-200 p-1.5 grid grid-cols-2 @2xl:grid-cols-4 gap-1.5 shadow-2xs">
         {[
           { id: 'visao_geral' as FinanceTab, label: 'Visão Geral', icon: BarChart3 },
           { id: 'relatorios' as FinanceTab, label: 'Relatórios', icon: FileText },
@@ -692,14 +697,14 @@ export const KioskFinanceiroScreen: React.FC<KioskFinanceiroScreenProps> = ({
               type="button"
               data-testid={`finance-tab-${tab.id}`}
               onClick={() => setActiveTab(tab.id)}
-              className={`min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+              className={`min-h-[40px] px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer leading-tight text-center ${
                 isActive
                   ? 'bg-slate-900 text-white shadow-2xs'
                   : 'text-slate-700 hover:bg-slate-100'
               }`}
             >
               <Icon className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">{tab.label}</span>
+              <span className="whitespace-normal break-words">{tab.label}</span>
             </button>
           );
         })}
@@ -709,27 +714,29 @@ export const KioskFinanceiroScreen: React.FC<KioskFinanceiroScreenProps> = ({
       {activeTab !== 'taxas' && (
         <div
           data-testid="finance-filters-panel"
-          className="bg-white rounded-2xl border border-slate-200 p-3 space-y-2.5 shadow-2xs"
+          className="bg-white rounded-2xl border border-slate-200 p-3.5 space-y-3 shadow-2xs min-w-0"
         >
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="flex items-center gap-1.5 text-xs font-black text-slate-800">
-              <Filter className="w-3.5 h-3.5 text-sky-700" />
-              <span>Filtros Financeiros</span>
+          <div className="flex flex-col @lg:flex-row @lg:items-center @lg:justify-between gap-2.5">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-1.5 text-xs font-black text-slate-900">
+                <Filter className="w-3.5 h-3.5 text-sky-700 shrink-0" />
+                <span>Filtros Financeiros</span>
+              </div>
               {report && (
-                <span className="text-[10px] font-mono font-semibold text-slate-500 ml-1">
-                  ({formatFullIsoDate(report.startDate)} – {formatFullIsoDate(report.endDate)})
-                </span>
+                <p className="text-[11px] font-mono tabular-nums font-medium text-slate-500 break-words">
+                  {formatFullIsoDate(report.startDate)} – {formatFullIsoDate(report.endDate)}
+                </p>
               )}
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center flex-wrap gap-1.5 shrink-0">
               <button
                 type="button"
                 data-testid="finance-export-csv-btn"
                 disabled={exportingFormat !== null || loading}
                 onClick={() => void handleExport('csv')}
-                className="min-h-[32px] px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-300 text-[11px] font-bold text-slate-800 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                className="min-h-[34px] px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-300 text-[11px] font-bold text-slate-800 flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
               >
-                <FileDown className="w-3.5 h-3.5" />
+                <FileDown className="w-3.5 h-3.5 shrink-0" />
                 <span>{exportingFormat === 'csv' ? 'CSV...' : 'CSV'}</span>
               </button>
               <button
@@ -737,30 +744,30 @@ export const KioskFinanceiroScreen: React.FC<KioskFinanceiroScreenProps> = ({
                 data-testid="finance-export-pdf-btn"
                 disabled={exportingFormat !== null || loading}
                 onClick={() => void handleExport('pdf')}
-                className="min-h-[32px] px-2.5 py-1 rounded-lg bg-sky-700 hover:bg-sky-600 text-[11px] font-bold text-white flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                className="min-h-[34px] px-3 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-600 text-[11px] font-bold text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
               >
-                <FileDown className="w-3.5 h-3.5" />
+                <FileDown className="w-3.5 h-3.5 shrink-0" />
                 <span>{exportingFormat === 'pdf' ? 'PDF...' : 'PDF'}</span>
               </button>
               <button
                 type="button"
                 aria-label="Atualizar dados financeiros"
                 onClick={() => void loadFinanceData()}
-                className="min-h-[32px] w-8 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 flex items-center justify-center text-slate-700 cursor-pointer"
+                className="min-h-[34px] w-9 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 flex items-center justify-center text-slate-700 cursor-pointer shrink-0"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               </button>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-            <div>
-              <label className="text-[10px] font-bold text-slate-500 uppercase block mb-0.5">Período</label>
+          <div className="grid grid-cols-1 @lg:grid-cols-2 @4xl:grid-cols-4 gap-2.5">
+            <div className="min-w-0">
+              <label className="text-[11px] font-semibold text-slate-600 block mb-1">Período</label>
               <select
                 data-testid="finance-filter-period"
                 value={periodPreset}
                 onChange={(e) => setPeriodPreset(e.target.value as FinancialPeriodPreset)}
-                className="w-full min-h-[36px] px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-900 focus:outline-none focus:border-sky-600"
+                className="w-full min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-900 focus:outline-none focus:border-sky-600"
               >
                 {PERIOD_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -770,13 +777,13 @@ export const KioskFinanceiroScreen: React.FC<KioskFinanceiroScreenProps> = ({
               </select>
             </div>
 
-            <div>
-              <label className="text-[10px] font-bold text-slate-500 uppercase block mb-0.5">Modalidade</label>
+            <div className="min-w-0">
+              <label className="text-[11px] font-semibold text-slate-600 block mb-1">Modalidade</label>
               <select
                 data-testid="finance-filter-modality"
                 value={modalityFilter}
                 onChange={(e) => setModalityFilter(e.target.value as PosPaymentModality | 'todas')}
-                className="w-full min-h-[36px] px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-900 focus:outline-none focus:border-sky-600"
+                className="w-full min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-900 focus:outline-none focus:border-sky-600"
               >
                 {MODALITY_FILTER_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -786,13 +793,13 @@ export const KioskFinanceiroScreen: React.FC<KioskFinanceiroScreenProps> = ({
               </select>
             </div>
 
-            <div>
-              <label className="text-[10px] font-bold text-slate-500 uppercase block mb-0.5">Status</label>
+            <div className="min-w-0">
+              <label className="text-[11px] font-semibold text-slate-600 block mb-1">Status</label>
               <select
                 data-testid="finance-filter-status"
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value as PaymentEntryStatus | 'todos')}
-                className="w-full min-h-[36px] px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-900 focus:outline-none focus:border-sky-600"
+                className="w-full min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-900 focus:outline-none focus:border-sky-600"
               >
                 {STATUS_FILTER_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -802,42 +809,42 @@ export const KioskFinanceiroScreen: React.FC<KioskFinanceiroScreenProps> = ({
               </select>
             </div>
 
-            <div>
-              <label className="text-[10px] font-bold text-slate-500 uppercase block mb-0.5">Comanda / ID</label>
+            <div className="min-w-0">
+              <label className="text-[11px] font-semibold text-slate-600 block mb-1">Comanda / ID</label>
               <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   data-testid="finance-filter-search"
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
                   placeholder="Ex: GS #5 ou ID"
-                  className="w-full min-h-[36px] pl-8 pr-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-900 focus:outline-none focus:border-sky-600"
+                  className="w-full min-h-[38px] pl-8 pr-3 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-900 focus:outline-none focus:border-sky-600"
                 />
               </div>
             </div>
           </div>
 
           {periodPreset === 'personalizado' && (
-            <div className="grid grid-cols-2 gap-2 pt-1">
-              <div>
-                <label className="text-[10px] font-bold text-slate-500 uppercase block mb-0.5">Data inicial</label>
+            <div className="grid grid-cols-1 @lg:grid-cols-2 gap-2.5 pt-1">
+              <div className="min-w-0">
+                <label className="text-[11px] font-semibold text-slate-600 block mb-1">Data inicial</label>
                 <input
                   type="date"
                   data-testid="finance-filter-start-date"
                   value={customStartDate}
                   onChange={(e) => setCustomStartDate(e.target.value)}
-                  className="w-full min-h-[36px] px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-900"
+                  className="w-full min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-900"
                 />
               </div>
-              <div>
-                <label className="text-[10px] font-bold text-slate-500 uppercase block mb-0.5">Data final</label>
+              <div className="min-w-0">
+                <label className="text-[11px] font-semibold text-slate-600 block mb-1">Data final</label>
                 <input
                   type="date"
                   data-testid="finance-filter-end-date"
                   value={customEndDate}
                   onChange={(e) => setCustomEndDate(e.target.value)}
-                  className="w-full min-h-[36px] px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-900"
+                  className="w-full min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-900"
                 />
               </div>
             </div>
@@ -871,7 +878,7 @@ export const KioskFinanceiroScreen: React.FC<KioskFinanceiroScreenProps> = ({
       {/* ABA 1: VISÃO GERAL                                                 */}
       {/* ================================================================= */}
       {activeTab === 'visao_geral' && (
-        <div className="space-y-3">
+        <div className="space-y-3.5 min-w-0">
           {loading && !report ? (
             <div className="p-8 bg-white rounded-2xl border border-slate-200 text-center text-xs font-semibold text-slate-500">
               Carregando painel financeiro do servidor...
@@ -879,58 +886,58 @@ export const KioskFinanceiroScreen: React.FC<KioskFinanceiroScreenProps> = ({
           ) : report ? (
             <>
               {/* KPIs principais */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                <div className="p-3.5 bg-white rounded-2xl border border-sky-200 shadow-2xs space-y-1">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[10px] font-black uppercase tracking-wide text-sky-800">
+              <div className="grid grid-cols-1 @2xl:grid-cols-3 gap-3">
+                <div className="p-4 bg-white rounded-2xl border border-sky-200 shadow-2xs flex flex-col justify-between gap-2 min-w-0">
+                  <div className="flex items-start justify-between gap-2 min-w-0">
+                    <span className="text-xs font-bold leading-snug text-sky-900 break-words min-w-0">
                       Faturamento Bruto Recebido
                     </span>
-                    <DollarSign className="w-4 h-4 text-sky-600" />
+                    <DollarSign className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
                   </div>
                   <div
                     data-testid="finance-kpi-gross"
-                    className="text-xl font-black font-mono text-slate-950"
+                    className="text-2xl font-black font-mono tabular-nums tracking-tight leading-tight text-slate-950 break-words"
                   >
                     {formatBrl(report.totals.grossRevenue)}
                   </div>
-                  <div className="flex items-center gap-1.5 text-[10px] text-slate-600 font-semibold">
+                  <div className="flex items-center flex-wrap gap-1.5 text-[11px] text-slate-600 font-medium leading-snug">
                     <ChangeBadge value={report.comparison.grossChangePercent} />
                     <span>vs período anterior</span>
                   </div>
                 </div>
 
-                <div className="p-3.5 bg-white rounded-2xl border border-amber-200 shadow-2xs space-y-1">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[10px] font-black uppercase tracking-wide text-amber-800">
+                <div className="p-4 bg-white rounded-2xl border border-amber-200 shadow-2xs flex flex-col justify-between gap-2 min-w-0">
+                  <div className="flex items-start justify-between gap-2 min-w-0">
+                    <span className="text-xs font-bold leading-snug text-amber-900 break-words min-w-0">
                       Taxas Estimadas (Operadoras)
                     </span>
-                    <Percent className="w-4 h-4 text-amber-600" />
+                    <Percent className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                   </div>
                   <div
                     data-testid="finance-kpi-fees"
-                    className="text-xl font-black font-mono text-amber-900"
+                    className="text-2xl font-black font-mono tabular-nums tracking-tight leading-tight text-amber-900 break-words"
                   >
                     {formatBrl(report.totals.estimatedFees)}
                   </div>
-                  <p className="text-[10px] text-slate-500 font-semibold">
+                  <p className="text-[11px] text-slate-500 font-medium leading-snug break-words">
                     Cálculo estimado pela taxa de cada pagamento
                   </p>
                 </div>
 
-                <div className="p-3.5 bg-emerald-50 rounded-2xl border-2 border-emerald-300 shadow-2xs space-y-1">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[10px] font-black uppercase tracking-wide text-emerald-900">
+                <div className="p-4 bg-emerald-50 rounded-2xl border-2 border-emerald-300 shadow-2xs flex flex-col justify-between gap-2 min-w-0">
+                  <div className="flex items-start justify-between gap-2 min-w-0">
+                    <span className="text-xs font-bold leading-snug text-emerald-950 break-words min-w-0">
                       Líquido Estimado
                     </span>
-                    <TrendingUp className="w-4 h-4 text-emerald-700" />
+                    <TrendingUp className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
                   </div>
                   <div
                     data-testid="finance-kpi-net"
-                    className="text-xl font-black font-mono text-emerald-950"
+                    className="text-2xl font-black font-mono tabular-nums tracking-tight leading-tight text-emerald-950 break-words"
                   >
                     {formatBrl(report.totals.estimatedNetRevenue)}
                   </div>
-                  <div className="flex items-center gap-1.5 text-[10px] text-emerald-900 font-semibold">
+                  <div className="flex items-center flex-wrap gap-1.5 text-[11px] text-emerald-900 font-medium leading-snug">
                     <ChangeBadge value={report.comparison.netChangePercent} />
                     <span>estimativa líquida</span>
                   </div>
@@ -940,49 +947,55 @@ export const KioskFinanceiroScreen: React.FC<KioskFinanceiroScreenProps> = ({
               {/* Indicador separado: Comissão do PraiaPay (2% sobre produtos) */}
               <div
                 data-testid="finance-kpi-praiapay-commission-card"
-                className="p-3.5 bg-indigo-50/70 rounded-2xl border border-indigo-300 shadow-2xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+                className="p-4 bg-indigo-50/70 rounded-2xl border border-indigo-300 shadow-2xs flex flex-col @xl:flex-row @xl:items-center @xl:justify-between gap-3 min-w-0"
               >
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-1.5">
-                    <Receipt className="w-4 h-4 text-indigo-700 shrink-0" />
-                    <span className="text-[11px] font-black uppercase tracking-wide text-indigo-950">
-                      Comissão do PraiaPay
-                    </span>
-                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-indigo-100 text-indigo-900">
-                      {Number(report.totals.platformCommissionPercentage || 2).toLocaleString('pt-BR', {
-                        minimumFractionDigits: 0,
-                        maximumFractionDigits: 2,
-                      })}% sobre produtos
-                    </span>
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <Receipt className="w-4 h-4 text-indigo-700 shrink-0 mt-0.5" />
+                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+                      <span className="text-xs font-black text-indigo-950 leading-snug">
+                        Comissão do PraiaPay
+                      </span>
+                      <span className="text-[11px] font-semibold text-indigo-800 whitespace-nowrap">
+                        · {Number(report.totals.platformCommissionPercentage || 2).toLocaleString('pt-BR', {
+                          minimumFractionDigits: 0,
+                          maximumFractionDigits: 2,
+                        })}% sobre produtos
+                      </span>
+                    </div>
                   </div>
-                  <p className="text-[10px] text-indigo-900/90 font-semibold">
-                    Base de cálculo: <span className="font-mono font-bold">{formatBrl(report.totals.platformCommissionBaseSubtotal)}</span> em produtos · separada das taxas das operadoras e dos 10% opcionais de serviço
+                  <p className="text-[11px] text-indigo-900/90 font-medium leading-relaxed break-words">
+                    Base de cálculo:{' '}
+                    <span className="font-mono tabular-nums font-bold text-indigo-950">
+                      {formatBrl(report.totals.platformCommissionBaseSubtotal)}
+                    </span>{' '}
+                    em produtos · separada das taxas das operadoras e dos 10% opcionais de serviço
                   </p>
                 </div>
-                <div className="flex sm:flex-col items-baseline sm:items-end gap-2 sm:gap-0.5 shrink-0">
+                <div className="flex flex-wrap @xl:flex-col items-baseline @xl:items-end justify-between @xl:justify-start gap-2 @xl:gap-1 shrink-0 pt-2.5 border-t border-indigo-200/80 @xl:pt-0 @xl:border-t-0">
                   <span
                     data-testid="finance-kpi-praiapay-commission"
-                    className="text-xl font-black font-mono text-indigo-950"
+                    className="text-2xl font-black font-mono tabular-nums tracking-tight leading-tight text-indigo-950 whitespace-nowrap"
                   >
                     {formatBrl(report.totals.platformCommissionAmount)}
                   </span>
-                  <div className="flex items-center gap-1 text-[10px] text-indigo-900 font-semibold">
+                  <div className="flex items-center gap-1.5 text-[11px] text-indigo-900 font-medium">
                     <ChangeBadge value={report.comparison.platformCommissionChangePercent} />
-                    <span>no período</span>
+                    <span className="whitespace-nowrap">no período</span>
                   </div>
                 </div>
               </div>
 
               {/* KPIs secundários */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                <div className="p-3 bg-white rounded-xl border border-slate-200">
-                  <span className="text-[10px] font-bold uppercase text-slate-500 block">
+              <div className="grid grid-cols-1 @xs:grid-cols-2 @3xl:grid-cols-4 gap-2.5">
+                <div className="p-3.5 bg-white rounded-xl border border-slate-200 flex flex-col justify-between gap-1.5 min-w-0">
+                  <span className="text-[11px] font-semibold leading-snug text-slate-600 break-words">
                     Pagamentos Confirmados
                   </span>
-                  <div className="flex items-baseline gap-1.5 mt-0.5">
+                  <div className="flex items-center flex-wrap gap-1.5">
                     <span
                       data-testid="finance-kpi-count"
-                      className="text-lg font-black font-mono text-slate-900"
+                      className="text-lg font-black font-mono tabular-nums leading-tight text-slate-900"
                     >
                       {report.totals.transactionsCount}
                     </span>
@@ -990,46 +1003,50 @@ export const KioskFinanceiroScreen: React.FC<KioskFinanceiroScreenProps> = ({
                   </div>
                 </div>
 
-                <div className="p-3 bg-white rounded-xl border border-slate-200">
-                  <span className="text-[10px] font-bold uppercase text-slate-500 block">
+                <div className="p-3.5 bg-white rounded-xl border border-slate-200 flex flex-col justify-between gap-1.5 min-w-0">
+                  <span className="text-[11px] font-semibold leading-snug text-slate-600 break-words">
                     Ticket Médio
                   </span>
                   <span
                     data-testid="finance-kpi-ticket"
-                    className="text-lg font-black font-mono text-slate-900 block mt-0.5"
+                    className="text-lg font-black font-mono tabular-nums leading-tight text-slate-900 break-words"
                   >
                     {formatBrl(report.totals.averageTicket)}
                   </span>
                 </div>
 
-                <div className="p-3 bg-white rounded-xl border border-amber-200">
-                  <span className="text-[10px] font-bold uppercase text-amber-800 block">
+                <div className="p-3.5 bg-white rounded-xl border border-amber-200 flex flex-col justify-between gap-1.5 min-w-0">
+                  <span className="text-[11px] font-semibold leading-snug text-amber-800 break-words">
                     Pendentes ({report.totals.pendingCount})
                   </span>
-                  <span className="text-sm font-black font-mono text-amber-900 block mt-1">
+                  <span className="text-base font-black font-mono tabular-nums leading-tight text-amber-900 break-words">
                     {formatBrl(report.totals.pendingAmount)}
                   </span>
                 </div>
 
-                <div className="p-3 bg-white rounded-xl border border-rose-200">
-                  <span className="text-[10px] font-bold uppercase text-rose-800 block">
+                <div className="p-3.5 bg-white rounded-xl border border-rose-200 flex flex-col justify-between gap-1.5 min-w-0">
+                  <span className="text-[11px] font-semibold leading-snug text-rose-800 break-words">
                     Canc. / Est. ({report.totals.cancelledCount}/{report.totals.refundedCount})
                   </span>
-                  <span className="text-sm font-black font-mono text-rose-900 block mt-1">
+                  <span className="text-base font-black font-mono tabular-nums leading-tight text-rose-900 break-words">
                     {formatBrl(report.totals.cancelledAmount + report.totals.refundedAmount)}
                   </span>
                 </div>
               </div>
 
               {/* Gráficos */}
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                <div className="p-3.5 bg-white rounded-2xl border border-slate-200 shadow-2xs space-y-2.5">
-                  <h3 className="text-xs font-black text-slate-900">Evolução do Faturamento</h3>
+              <div className="grid grid-cols-1 @3xl:grid-cols-2 gap-3">
+                <div className="p-4 bg-white rounded-2xl border border-slate-200 shadow-2xs space-y-3 min-w-0">
+                  <h3 className="text-sm font-black text-slate-900 leading-snug">
+                    Evolução do Faturamento
+                  </h3>
                   <RevenueEvolutionChart data={report.dailySeries} />
                 </div>
 
-                <div className="p-3.5 bg-white rounded-2xl border border-slate-200 shadow-2xs space-y-2.5">
-                  <h3 className="text-xs font-black text-slate-900">Participação por Modalidade</h3>
+                <div className="p-4 bg-white rounded-2xl border border-slate-200 shadow-2xs space-y-3 min-w-0">
+                  <h3 className="text-sm font-black text-slate-900 leading-snug">
+                    Participação por Modalidade
+                  </h3>
                   <ModalityShareDonut
                     items={report.byModality}
                     totalGross={report.totals.grossRevenue}
@@ -1038,44 +1055,52 @@ export const KioskFinanceiroScreen: React.FC<KioskFinanceiroScreenProps> = ({
               </div>
 
               {/* Cards independentes das 4 modalidades */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div className="grid grid-cols-1 @lg:grid-cols-2 @4xl:grid-cols-4 gap-2.5">
                 {report.byModality.map((m) => {
                   const meta = MODALITY_META[m.modality];
                   return (
                     <div
                       key={m.modality}
                       data-testid={`finance-modality-card-${m.modality}`}
-                      className={`p-3 bg-white rounded-2xl border ${meta.borderClass} shadow-2xs space-y-2`}
+                      className={`p-3.5 bg-white rounded-2xl border ${meta.borderClass} shadow-2xs flex flex-col gap-2.5 min-w-0`}
                     >
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <div className={`w-7 h-7 rounded-lg flex items-center justify-center ${meta.iconBg}`}>
-                            <ModalityIcon modality={m.modality} className="w-3.5 h-3.5" />
+                      <div className="flex items-start justify-between gap-2 flex-wrap min-w-0">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${meta.iconBg}`}>
+                            <ModalityIcon modality={m.modality} className="w-4 h-4" />
                           </div>
-                          <div>
-                            <h4 className="text-xs font-black text-slate-900">{m.label}</h4>
-                            <span className="text-[10px] text-slate-500 font-semibold">
+                          <div className="min-w-0">
+                            <h4 className="text-xs font-black text-slate-900 leading-snug break-words">
+                              {m.label}
+                            </h4>
+                            <span className="text-[11px] text-slate-500 font-medium tabular-nums block leading-tight">
                               {m.confirmedCount} pgto(s) · {m.sharePercent.toFixed(1).replace('.', ',')}%
                             </span>
                           </div>
                         </div>
-                        <span className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-md ${meta.badgeBg} ${meta.badgeText}`}>
+                        <span className={`text-[10px] font-mono tabular-nums font-bold px-2 py-0.5 rounded-md whitespace-nowrap shrink-0 ${meta.badgeBg} ${meta.badgeText}`}>
                           Taxa {formatPct(m.configuredFeePercentage)}
                         </span>
                       </div>
 
-                      <div className="space-y-1 text-[11px] pt-1 border-t border-slate-100">
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">Bruto</span>
-                          <span className="font-mono font-bold text-slate-900">{formatBrl(m.grossAmount)}</span>
+                      <div className="space-y-1.5 text-xs pt-2 border-t border-slate-100">
+                        <div className="flex items-baseline justify-between gap-2 min-w-0">
+                          <span className="text-slate-600">Bruto</span>
+                          <span className="font-mono tabular-nums font-bold text-slate-900 whitespace-nowrap">
+                            {formatBrl(m.grossAmount)}
+                          </span>
                         </div>
-                        <div className="flex justify-between">
-                          <span className="text-slate-500">Taxa est.</span>
-                          <span className="font-mono font-bold text-amber-800">- {formatBrl(m.feeAmount)}</span>
+                        <div className="flex items-baseline justify-between gap-2 min-w-0">
+                          <span className="text-slate-600">Taxa est.</span>
+                          <span className="font-mono tabular-nums font-bold text-amber-800 whitespace-nowrap">
+                            - {formatBrl(m.feeAmount)}
+                          </span>
                         </div>
-                        <div className="flex justify-between pt-0.5 border-t border-slate-100">
+                        <div className="flex items-baseline justify-between gap-2 pt-1.5 border-t border-slate-100 min-w-0">
                           <span className="font-bold text-emerald-900">Líquido est.</span>
-                          <span className="font-mono font-black text-emerald-800">{formatBrl(m.netAmount)}</span>
+                          <span className="font-mono tabular-nums font-black text-emerald-800 whitespace-nowrap">
+                            {formatBrl(m.netAmount)}
+                          </span>
                         </div>
                       </div>
                     </div>
@@ -1084,12 +1109,12 @@ export const KioskFinanceiroScreen: React.FC<KioskFinanceiroScreenProps> = ({
               </div>
 
               {/* Aviso de estimativa e independência financeira */}
-              <div className="p-3 bg-sky-50 rounded-2xl border border-sky-200 text-[11px] text-sky-950 space-y-1">
-                <div className="flex items-center gap-1.5 font-bold">
-                  <Info className="w-3.5 h-3.5 text-sky-700 shrink-0" />
+              <div className="p-3.5 bg-sky-50 rounded-2xl border border-sky-200 text-[11px] text-sky-950 space-y-1 min-w-0">
+                <div className="flex items-start gap-2 font-bold leading-snug">
+                  <Info className="w-3.5 h-3.5 text-sky-700 shrink-0 mt-0.5" />
                   <span>Valores líquidos são estimativas gerenciais</span>
                 </div>
-                <p className="text-sky-900 leading-snug">
+                <p className="text-sky-900 leading-relaxed break-words">
                   A liquidação efetiva depende das operadoras e instituições financeiras.{' '}
                   {report.totals.platformCommissionNote} {report.totals.serviceFeeNote}
                 </p>

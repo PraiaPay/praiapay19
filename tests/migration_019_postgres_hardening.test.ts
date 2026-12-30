@@ -1275,19 +1275,38 @@ async function runTests() {
     );
 
     const iamUser = 'praiapay-migrator@gen-lang-client-0181329874.iam';
+    const currentDbRes10 = await pg10.pool.query(`SELECT current_database() AS db`);
+    const dbName10 = String(currentDbRes10.rows[0].db);
     await pg10.pool.query(`
+      CREATE ROLE cloudsqlsuperuser NOLOGIN NOSUPERUSER CREATEDB CREATEROLE;
+      CREATE ROLE cs_postgres LOGIN NOSUPERUSER CREATEDB CREATEROLE IN ROLE cloudsqlsuperuser;
       CREATE ROLE praiapay_app LOGIN NOSUPERUSER CREATEDB CREATEROLE;
       CREATE ROLE "${iamUser}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
       GRANT USAGE ON SCHEMA public TO praiapay_app;
       GRANT USAGE ON SCHEMA public TO "${iamUser}";
+      GRANT CREATE ON SCHEMA public TO cloudsqlsuperuser;
+      ALTER DATABASE "${dbName10}" OWNER TO cloudsqlsuperuser;
       ALTER TABLE public.schema_migrations OWNER TO praiapay_app;
       ALTER TABLE public.comanda_payment_entries OWNER TO praiapay_app;
       ALTER TABLE public.kiosks OWNER TO praiapay_app;
       ALTER TABLE public.closed_comanda_receipts OWNER TO praiapay_app;
+      GRANT praiapay_app TO cs_postgres WITH ADMIN OPTION, INHERIT FALSE, SET FALSE;
     `);
 
-    // [30] Pré-criação DBA + validação empírica de CREATE na 1ª execução (Seção 1.7) + sucesso sem WITH GRANT OPTION/ADMIN OPTION
+    // [30] Pré-criação DBA sem REFERENCES falha explicitamente; Etapa 1A/1B/1C + 1ª execução com CREATE simples + 2ª execução com ZERO CREATE
+    await pg10.pool.query(`SET SESSION AUTHORIZATION cs_postgres`);
+    await assert.rejects(
+      () => pg10.pool.query(runbookPrepareSql),
+      /REFERENCES em public\.kiosks\(id\)/i
+    );
+    await pg10.pool.query('ROLLBACK');
+    await pg10.pool.query('SET SESSION AUTHORIZATION praiapay_app');
+    await pg10.pool.query(`GRANT REFERENCES (id) ON TABLE public.kiosks TO cs_postgres`);
+    await pg10.pool.query(`SET SESSION AUTHORIZATION cs_postgres`);
     await pg10.pool.query(runbookPrepareSql);
+    await pg10.pool.query('SET SESSION AUTHORIZATION praiapay_app');
+    await pg10.pool.query(`REVOKE REFERENCES (id) ON TABLE public.kiosks FROM cs_postgres`);
+    await pg10.pool.query('SET SESSION AUTHORIZATION postgres');
     await pg10.pool.query(`REVOKE CREATE ON SCHEMA public FROM "${iamUser}"`);
     await pg10.pool.query(`SET SESSION AUTHORIZATION "${iamUser}"`);
     await assert.rejects(
@@ -1304,7 +1323,7 @@ async function runTests() {
     await pg10.pool.query(`SET SESSION AUTHORIZATION "${iamUser}"`);
     await pg10.pool.query(migration019Sql);
     await pg10.pool.query('SET SESSION AUTHORIZATION postgres');
-    console.log('  ✓ [30] Opção A: 1ª execução exige apenas CREATE simples (índices Seção 1.7), sem WITH GRANT OPTION/ADMIN OPTION; 2ª execução passa com ZERO CREATE (PGlite)');
+    console.log('  ✓ [30] Opção A: fail-fast sem REFERENCES (id), Etapa 1A/1B/1C, CREATE simples na 1ª execução e ZERO CREATE na 2ª (PGlite)');
 
     // [31] Fail-closed: trigger desabilitado OU CREATE direto em praiapay_audit_owner bloqueia migrador sem ADMIN OPTION
     await pg10.pool.query(`ALTER TABLE public.financial_rate_change_history DISABLE TRIGGER trg_financial_rate_history_no_truncate`);
@@ -1326,23 +1345,29 @@ async function runTests() {
     await pg10.pool.query(`REVOKE CREATE ON SCHEMA public FROM praiapay_audit_owner`);
     console.log('  ✓ [31] Opção A fail-closed: trigger desabilitado ou CREATE direto em praiapay_audit_owner bloqueia execução sem ADMIN OPTION (PGlite)');
 
-    // [32] Reexecução idempotente dos runbooks DBA + limpeza completa
+    // [32] Reexecução idempotente dos runbooks DBA sem REFERENCES (id) + limpeza completa com validação zero resíduos
+    await pg10.pool.query(`SET SESSION AUTHORIZATION cs_postgres`);
     await pg10.pool.query(runbookPrepareSql);
     await pg10.pool.query(runbookCleanupSql);
+    await pg10.pool.query('SET SESSION AUTHORIZATION postgres');
     const cleanRes = await pg10.pool.query(`
       SELECT
         has_schema_privilege('${iamUser}', 'public', 'CREATE') AS mig_create,
         pg_has_role('${iamUser}', 'praiapay_app', 'MEMBER') AS mig_in_app,
         pg_has_role('${iamUser}', 'praiapay_audit_owner', 'MEMBER') AS mig_in_audit,
-        has_schema_privilege('praiapay_audit_owner', 'public', 'CREATE') AS audit_create
+        has_schema_privilege('praiapay_audit_owner', 'public', 'CREATE') AS audit_create,
+        has_any_column_privilege('cs_postgres', 'public.kiosks', 'REFERENCES') AS cs_kiosks_ref,
+        has_any_column_privilege('cs_postgres', 'public.closed_comanda_receipts', 'REFERENCES') AS cs_receipts_ref
     `);
     assert.deepEqual(cleanRes.rows[0], {
       mig_create: false,
       mig_in_app: false,
       mig_in_audit: false,
       audit_create: false,
+      cs_kiosks_ref: false,
+      cs_receipts_ref: false,
     });
-    console.log('  ✓ [32] Opção A: runbooks DBA são idempotentes e deixam zero privilégios residuais (PGlite)');
+    console.log('  ✓ [32] Opção A: runbooks DBA são idempotentes sem REFERENCES (id) e deixam zero privilégios residuais (PGlite)');
   } finally {
     await pg10.cleanup();
     fs.rmSync(subsetOptADir, { recursive: true, force: true });

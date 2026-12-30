@@ -1022,11 +1022,57 @@ async function runTests() {
       ALTER TABLE public.kiosks OWNER TO praiapay_app;
       ALTER TABLE public.closed_comanda_receipts OWNER TO praiapay_app;
       GRANT praiapay_app TO cs_postgres WITH ADMIN OPTION, INHERIT FALSE, SET FALSE;
-      GRANT REFERENCES ON public.kiosks TO cs_postgres;
-      GRANT REFERENCES ON public.closed_comanda_receipts TO cs_postgres;
     `);
 
-    // 6.1 Etapa 1 — Executa o runbook REAL de preparação DBA como `cs_postgres` (não-SUPERUSER)
+    // 6.0 Cenário real Cloud SQL PG 18: cs_postgres NÃO possui REFERENCES em kiosks nem em closed_comanda_receipts
+    const noRefRes = await optAPg.pool.query(`
+      SELECT
+        has_any_column_privilege('cs_postgres', 'public.kiosks', 'REFERENCES') AS cs_kiosks_ref,
+        has_any_column_privilege('cs_postgres', 'public.closed_comanda_receipts', 'REFERENCES') AS cs_receipts_ref
+    `);
+    assert(
+      noRefRes.rows[0].cs_kiosks_ref === false && noRefRes.rows[0].cs_receipts_ref === false,
+      'Opção A Cenário Real (PGlite): cs_postgres inicia sem REFERENCES em public.kiosks e public.closed_comanda_receipts'
+    );
+
+    let missingRefErr = '';
+    await optAPg.pool.query(`SET SESSION AUTHORIZATION cs_postgres;`);
+    try {
+      await optAPg.pool.query(runbookPrepareSql);
+    } catch (err: any) {
+      missingRefErr = String(err?.message || err);
+      await optAPg.pool.query(`ROLLBACK;`);
+    } finally {
+      await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
+    }
+    assert(
+      /REFERENCES em public\.kiosks\(id\)/i.test(missingRefErr),
+      'Opção A Fail-Fast (PGlite): runbook DBA falha explicitamente quando cs_postgres não possui REFERENCES (id) em public.kiosks'
+    );
+
+    // 6.1 Etapa 1A (praiapay_app concede APENAS REFERENCES (id) em kiosks) -> Etapa 1B (cs_postgres executa runbook) -> Etapa 1C (revogação IMEDIATA)
+    await optAPg.pool.query(`SET SESSION AUTHORIZATION praiapay_app;`);
+    try {
+      await optAPg.pool.query(`GRANT REFERENCES (id) ON TABLE public.kiosks TO cs_postgres;`);
+    } finally {
+      await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
+    }
+
+    const colOnlyRefRes = await optAPg.pool.query(`
+      SELECT
+        has_table_privilege('cs_postgres', 'public.kiosks', 'REFERENCES') AS tbl_ref,
+        has_column_privilege('cs_postgres', 'public.kiosks', 'id', 'REFERENCES') AS id_ref,
+        has_table_privilege('cs_postgres', 'public.kiosks', 'SELECT') AS tbl_sel,
+        has_any_column_privilege('cs_postgres', 'public.closed_comanda_receipts', 'REFERENCES') AS receipts_ref
+    `);
+    assert(
+      colOnlyRefRes.rows[0].tbl_ref === false &&
+        colOnlyRefRes.rows[0].id_ref === true &&
+        colOnlyRefRes.rows[0].tbl_sel === false &&
+        colOnlyRefRes.rows[0].receipts_ref === false,
+      'Opção A Etapa 1A (PGlite): apenas REFERENCES (id) em public.kiosks concedido (sem table-level, sem SELECT, sem closed_comanda_receipts)'
+    );
+
     await optAPg.pool.query(`SET SESSION AUTHORIZATION cs_postgres;`);
     try {
       await optAPg.pool.query(runbookPrepareSql);
@@ -1034,9 +1080,38 @@ async function runTests() {
       await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
     }
 
+    // Etapa 1C: revogação IMEDIATA de REFERENCES (id) ANTES da Etapa 2
+    await optAPg.pool.query(`SET SESSION AUTHORIZATION praiapay_app;`);
+    try {
+      await optAPg.pool.query(`REVOKE REFERENCES (id) ON TABLE public.kiosks FROM cs_postgres;`);
+    } finally {
+      await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
+    }
+
     const afterPrepRes = await optAPg.pool.query(`
       SELECT
         pg_has_role('cs_postgres', 'pg_database_owner', 'MEMBER') AS cs_is_db_owner,
+        has_any_column_privilege('cs_postgres', 'public.kiosks', 'REFERENCES') AS cs_kiosks_ref,
+        has_any_column_privilege('cs_postgres', 'public.closed_comanda_receipts', 'REFERENCES') AS cs_receipts_ref,
+        has_any_column_privilege('praiapay_audit_owner', 'public.kiosks', 'REFERENCES') AS audit_kiosks_ref,
+        EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_class c
+          CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) racl
+          JOIN pg_catalog.pg_roles r ON r.rolname = '${EXPECTED_PG_IAM_USER}'
+          WHERE c.oid = 'public.kiosks'::regclass
+            AND racl.grantee = r.oid
+            AND racl.privilege_type = 'REFERENCES'
+        ) OR EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_attribute a
+          CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) aacl
+          JOIN pg_catalog.pg_roles r ON r.rolname = '${EXPECTED_PG_IAM_USER}'
+          WHERE a.attrelid = 'public.kiosks'::regclass
+            AND a.attnum > 0 AND NOT a.attisdropped
+            AND aacl.grantee = r.oid
+            AND aacl.privilege_type = 'REFERENCES'
+        ) AS mig_direct_kiosks_ref,
         has_schema_privilege('${EXPECTED_PG_IAM_USER}', 'public', 'CREATE') AS mig_create,
         COALESCE((
           SELECT bool_or(acl.is_grantable)
@@ -1065,6 +1140,10 @@ async function runTests() {
     const ap = afterPrepRes.rows[0];
     assert(
       ap.cs_is_db_owner === true &&
+        ap.cs_kiosks_ref === false &&
+        ap.cs_receipts_ref === false &&
+        ap.audit_kiosks_ref === false &&
+        ap.mig_direct_kiosks_ref === false &&
         ap.mig_create === true &&
         ap.mig_create_grantable === false &&
         ap.mig_in_audit === false &&
@@ -1075,16 +1154,84 @@ async function runTests() {
         ap.cs_inh_audit === false &&
         ap.cs_set_audit === false &&
         ap.cs_residual_self_grants === 0,
-      'Opção A Etapa 1 (PGlite): runbook DBA não-SUPERUSER concede apenas CREATE simples (SEM WITH GRANT OPTION), sem ADMIN OPTION e zero resíduos'
+      'Opção A Etapa 1B+1C (PGlite): runbook DBA não-SUPERUSER executa com REFERENCES (id) temporário, zero resíduos após 1C (zero direto no migrador) e apenas CREATE simples sem WITH GRANT OPTION'
     );
 
-    // 6.2 Etapa 2 — Executa migration 019 como migrador IAM (CREATE simples temporário, ZERO WITH GRANT OPTION, ZERO ADMIN OPTION)
+    // 6.2 Etapa 2 — Executa migration 019 como migrador IAM (ZERO REFERENCES em cs_postgres/audit_owner, CREATE simples temporário, ZERO WITH GRANT OPTION, ZERO ADMIN OPTION)
     await optAPg.pool.query(`SET SESSION AUTHORIZATION "${EXPECTED_PG_IAM_USER}";`);
     try {
       const optARun = await runPendingMigrations(optAPg.pool, optA019Dir);
       assert(
         optARun.applied.includes('019_financial_module_and_cash_modality'),
-        'Opção A Etapa 2 (PGlite): migrador IAM aplica 019 com CREATE simples temporário, SEM WITH GRANT OPTION e SEM ADMIN OPTION'
+        'Opção A Etapa 2 (PGlite): migrador IAM aplica 019 sem REFERENCES residual, com CREATE simples temporário, SEM WITH GRANT OPTION e SEM ADMIN OPTION'
+      );
+    } finally {
+      await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
+    }
+
+    // 6.2b Valida TODAS as 4 FKs financeiras (RESTRICT, validadas e apontando para tabelas/colunas exatas) e enforcement runtime após revogação
+    const fksRes = await optAPg.pool.query(`
+      SELECT
+        cl.relname AS tbl,
+        c.conname,
+        c.confdeltype,
+        c.convalidated,
+        rcl.relname AS ref_tbl,
+        ARRAY(
+          SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY u(attnum, ord)
+          JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = u.attnum
+          ORDER BY u.ord
+        ) AS cols,
+        ARRAY(
+          SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY u(attnum, ord)
+          JOIN pg_catalog.pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = u.attnum
+          ORDER BY u.ord
+        ) AS ref_cols
+      FROM pg_catalog.pg_constraint c
+      JOIN pg_catalog.pg_class cl ON cl.oid = c.conrelid
+      JOIN pg_catalog.pg_class rcl ON rcl.oid = c.confrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = cl.relnamespace
+      WHERE n.nspname = 'public'
+        AND c.contype = 'f'
+        AND c.conname IN (
+          'fk_comanda_payment_entries_kiosk_restrict',
+          'fk_comanda_payment_entries_receipt_restrict',
+          'fk_kiosk_payment_modality_rates_kiosk_restrict',
+          'fk_financial_rate_hist_kiosk_restrict'
+        )
+      ORDER BY c.conname
+    `);
+    assert(
+      fksRes.rows.length === 4 &&
+        fksRes.rows.every((r: any) => r.confdeltype === 'r' && r.convalidated === true),
+      'Opção A FKs (PGlite): todas as 4 FKs financeiras estão criadas, validadas e com ON DELETE RESTRICT'
+    );
+
+    await optAPg.pool.query(`SET SESSION AUTHORIZATION praiapay_app;`);
+    try {
+      await optAPg.pool.query(
+        `INSERT INTO public.kiosks (id, code, name, beach, city, state, phone, region, total_umbrellas, manager_name, created_at, updated_at) VALUES ('k_opta_fk', 'KOPTA', 'Quiosque FK', 'Praia Teste', 'Rio', 'RJ', '21999990001', 'Sudeste', 10, 'Gestor', 1000, 1000)`
+      );
+      await optAPg.pool.query(
+        `INSERT INTO public.financial_rate_change_history (id, kiosk_id, modality, previous_fee_percentage, new_fee_percentage, created_at) VALUES ('h_opta_fk', 'k_opta_fk', 'credito', 0, 2.50, 1000)`
+      );
+      let orphanCode = '';
+      try {
+        await optAPg.pool.query(
+          `INSERT INTO public.financial_rate_change_history (id, kiosk_id, modality, previous_fee_percentage, new_fee_percentage, created_at) VALUES ('h_opta_orphan', 'k_missing', 'credito', 0, 2.50, 1000)`
+        );
+      } catch (err: any) {
+        orphanCode = String(err?.code || '');
+      }
+      let deleteCode = '';
+      try {
+        await optAPg.pool.query(`DELETE FROM public.kiosks WHERE id = 'k_opta_fk'`);
+      } catch (err: any) {
+        deleteCode = String(err?.code || '');
+      }
+      assert(
+        orphanCode === '23503' && (deleteCode === '23001' || deleteCode === '23503'),
+        `Opção A Runtime FK (PGlite): mesmo após revogar REFERENCES (id), FK bloqueia órfão (${orphanCode}) e impede DELETE de quiosque com histórico (${deleteCode})`
       );
     } finally {
       await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
@@ -1109,6 +1256,11 @@ async function runTests() {
         has_schema_privilege('${EXPECTED_PG_IAM_USER}', 'public', 'CREATE') AS mig_create,
         pg_has_role('${EXPECTED_PG_IAM_USER}', 'praiapay_app', 'MEMBER') AS mig_in_app,
         pg_has_role('${EXPECTED_PG_IAM_USER}', 'praiapay_audit_owner', 'MEMBER') AS mig_in_audit,
+        has_any_column_privilege('cs_postgres', 'public.kiosks', 'REFERENCES') AS cs_kiosks_ref,
+        has_any_column_privilege('cs_postgres', 'public.closed_comanda_receipts', 'REFERENCES') AS cs_receipts_ref,
+        has_any_column_privilege('praiapay_audit_owner', 'public.kiosks', 'REFERENCES') AS audit_kiosks_ref,
+        has_any_column_privilege('${EXPECTED_PG_IAM_USER}', 'public.kiosks', 'REFERENCES') AS mig_kiosks_ref,
+        has_any_column_privilege('${EXPECTED_PG_IAM_USER}', 'public.closed_comanda_receipts', 'REFERENCES') AS mig_receipts_ref,
         has_schema_privilege('praiapay_audit_owner', 'public', 'CREATE') AS audit_create,
         has_table_privilege('praiapay_app', 'public.kiosk_payment_modality_rates', 'SELECT') AS app_rates_sel,
         has_table_privilege('praiapay_app', 'public.kiosk_payment_modality_rates', 'INSERT') AS app_rates_ins,
@@ -1128,6 +1280,11 @@ async function runTests() {
         ac.mig_create === false &&
         ac.mig_in_app === false &&
         ac.mig_in_audit === false &&
+        ac.cs_kiosks_ref === false &&
+        ac.cs_receipts_ref === false &&
+        ac.audit_kiosks_ref === false &&
+        ac.mig_kiosks_ref === false &&
+        ac.mig_receipts_ref === false &&
         ac.audit_create === false &&
         ac.app_rates_sel === true &&
         ac.app_rates_ins === true &&
@@ -1138,7 +1295,7 @@ async function runTests() {
         ac.app_hist_upd === false &&
         ac.app_hist_del === false &&
         ac.app_hist_trunc === false,
-      'Opção A Etapa 3 (PGlite): limpeza DBA deixa ownership preservado, ACLs mínimas e zero privilégios temporários'
+      'Opção A Etapa 3 (PGlite): limpeza DBA deixa ownership preservado, ACLs mínimas e zero privilégios temporários (incluindo REFERENCES)'
     );
 
     // 6.4 Fail-closed: se houver violação de privilégio em auditoria, migrador sem ADMIN OPTION bloqueia e faz rollback
@@ -1186,7 +1343,7 @@ async function runTests() {
       await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
     }
 
-    // 6.6 Idempotência do runbook DBA: reexecutar como cs_postgres não gera erro nem resíduos
+    // 6.6 Idempotência dos runbooks DBA SEM REFERENCES (id) + detecção fail-closed de resíduo da Etapa 1C
     await optAPg.pool.query(`SET SESSION AUTHORIZATION cs_postgres;`);
     try {
       await optAPg.pool.query(runbookPrepareSql);
@@ -1194,7 +1351,37 @@ async function runTests() {
     } finally {
       await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
     }
-    assert(true, 'Opção A Idempotência (PGlite): runbooks DBA de preparação e limpeza são idempotentes');
+    assert(true, 'Opção A Idempotência (PGlite): reexecução dos runbooks DBA funciona sem REFERENCES (id) em public.kiosks');
+
+    // Simula esquecimento da Etapa 1C e confirma que cleanup detecta o resíduo e revoga migrador IAM mesmo assim
+    await optAPg.pool.query(`SET SESSION AUTHORIZATION praiapay_app;`);
+    await optAPg.pool.query(`GRANT REFERENCES (id) ON TABLE public.kiosks TO cs_postgres;`);
+    await optAPg.pool.query(`SET SESSION AUTHORIZATION cs_postgres;`);
+    await optAPg.pool.query(`GRANT praiapay_app TO "${EXPECTED_PG_IAM_USER}" WITH INHERIT TRUE, SET FALSE;`);
+    await optAPg.pool.query(`GRANT CREATE ON SCHEMA public TO "${EXPECTED_PG_IAM_USER}";`);
+    let cleanupDetectedRef = false;
+    try {
+      await optAPg.pool.query(runbookCleanupSql);
+    } catch (err: any) {
+      cleanupDetectedRef = /Resíduo detectado \(Etapa 1C pendente\)/i.test(String(err?.message || err));
+    } finally {
+      await optAPg.pool.query(`SET SESSION AUTHORIZATION praiapay_app;`);
+      await optAPg.pool.query(`REVOKE REFERENCES (id) ON TABLE public.kiosks FROM cs_postgres;`);
+      await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
+    }
+    const postPartialCleanup = await optAPg.pool.query(`
+      SELECT
+        has_schema_privilege('${EXPECTED_PG_IAM_USER}', 'public', 'CREATE') AS mig_create,
+        pg_has_role('${EXPECTED_PG_IAM_USER}', 'praiapay_app', 'MEMBER') AS mig_in_app,
+        has_any_column_privilege('cs_postgres', 'public.kiosks', 'REFERENCES') AS cs_kiosks_ref
+    `);
+    assert(
+      cleanupDetectedRef &&
+        postPartialCleanup.rows[0].mig_create === false &&
+        postPartialCleanup.rows[0].mig_in_app === false &&
+        postPartialCleanup.rows[0].cs_kiosks_ref === false,
+      'Opção A Cleanup Fail-Closed (PGlite): detecta REFERENCES (id) pendente da Etapa 1C e revoga temporários do migrador IAM mesmo assim'
+    );
   } finally {
     await optAPg.cleanup();
     fs.rmSync(optABaseDir, { recursive: true, force: true });

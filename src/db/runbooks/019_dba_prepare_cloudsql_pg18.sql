@@ -1,13 +1,36 @@
 -- ==============================================================================
--- PRAIAPAY — RUNBOOK DBA (ETAPA 1 DE 3): PREPARAÇÃO PARA MIGRATION 019
---            CLOUD SQL POSTGRESQL 18 (OPÇÃO A — ZERO CREATE NO MIGRADOR IAM)
+-- PRAIAPAY — RUNBOOK DBA (ETAPA 1B DE 3): PREPARAÇÃO PARA MIGRATION 019
+--            CLOUD SQL POSTGRESQL 18 (OPÇÃO A — MÍNIMO PRIVILÉGIO)
 -- ==============================================================================
 -- ATENÇÃO:
 -- - NÃO está em `src/db/migrations/` (não é executado automaticamente pelo CLI).
 -- - NÃO executar em produção sem autorização explícita e validação prévia em clone/staging.
 -- - Executar conectado em `praiapay_production` como `postgres` (`cloudsqlsuperuser`,
 --   membro de `pg_database_owner` com `CREATEROLE` e `has_database_privilege(..., 'CREATE') = true`).
--- - Objetivo:
+--
+-- PROTOCOLO DE PRIVILÉGIO TEMPORÁRIO PARA FKs (Cloud SQL PostgreSQL 18):
+--   No Cloud SQL real, `public.kiosks` e `public.closed_comanda_receipts` pertencem a
+--   `praiapay_app`, e `postgres` NÃO possui `REFERENCES` direto sobre nenhuma delas.
+--   - `public.closed_comanda_receipts` NÃO exige nenhum privilégio para `postgres`:
+--     ela é referenciada apenas na migration 019 (Seção 1.2) pelo migrador IAM enquanto
+--     herda temporariamente `praiapay_app` (owner de ambas as tabelas).
+--   - `public.kiosks(id)` é referenciada pelas FKs `ON DELETE RESTRICT` das duas tabelas
+--     pré-criadas abaixo (`kiosk_payment_modality_rates` e `financial_rate_change_history`).
+--   - Sequência exata e mínima (ZERO `SUPERUSER`, ZERO `CREATEROLE`, ZERO `ADMIN OPTION`,
+--     ZERO `WITH GRANT OPTION`, ZERO `SELECT`/`INSERT`/`UPDATE`/`DELETE` em `kiosks`):
+--       * ETAPA 1A (conectado como `praiapay_app`, owner de `public.kiosks`):
+--           GRANT REFERENCES (id) ON TABLE public.kiosks TO postgres;
+--       * ETAPA 1B (conectado como `postgres` — ESTE RUNBOOK):
+--           Cria objetos, FKs, função canônica, triggers, transfere ownership de auditoria
+--           para `praiapay_audit_owner` e concede temporários ao migrador IAM.
+--       * ETAPA 1C (conectado como `praiapay_app`, IMEDIATAMENTE após o COMMIT da 1B,
+--         ANTES mesmo de iniciar a Etapa 2):
+--           REVOKE REFERENCES (id) ON TABLE public.kiosks FROM postgres;
+--     (Duração do `REFERENCES (id)`: apenas a transação da Etapa 1B. Nem `postgres`, nem
+--      `praiapay_audit_owner`, nem o migrador IAM retêm `REFERENCES` após a Etapa 1C.
+--      Em reexecuções idempotentes após as tabelas já existirem, `REFERENCES (id)` NÃO é exigido.)
+--
+-- - Objetivo da Etapa 1B:
 --   1. Criar `praiapay_audit_owner` (`NOLOGIN`) com `USAGE` em `public` (sem `CREATE` após COMMIT).
 --   2. Pré-criar `public.kiosk_payment_modality_rates` com privilégios mínimos para `praiapay_app`.
 --   3. Pré-criar `public.financial_rate_change_history`, a função canônica
@@ -48,6 +71,20 @@ BEGIN
 
   IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'praiapay-migrator@gen-lang-client-0181329874.iam') THEN
     RAISE EXCEPTION 'Role IAM praiapay-migrator@gen-lang-client-0181329874.iam não encontrada.';
+  END IF;
+
+  IF pg_catalog.to_regclass('public.kiosks') IS NULL THEN
+    RAISE EXCEPTION 'Tabela-base obrigatória public.kiosks não encontrada.';
+  END IF;
+
+  -- Somente exige REFERENCES (id) temporário se alguma das 2 tabelas com FK ainda não existir.
+  IF (
+    pg_catalog.to_regclass('public.kiosk_payment_modality_rates') IS NULL
+    OR pg_catalog.to_regclass('public.financial_rate_change_history') IS NULL
+  ) AND NOT pg_catalog.has_column_privilege(current_user, 'public.kiosks', 'id', 'REFERENCES') THEN
+    RAISE EXCEPTION
+      'Executor (%) não possui privilégio REFERENCES em public.kiosks(id). Execute a Etapa 1A como praiapay_app: GRANT REFERENCES (id) ON TABLE public.kiosks TO %I; execute este runbook e revogue IMEDIATAMENTE (Etapa 1C) como praiapay_app: REVOKE REFERENCES (id) ON TABLE public.kiosks FROM %I;',
+      current_user, current_user, current_user;
   END IF;
 END $$;
 
@@ -283,6 +320,14 @@ BEGIN
       AND acl.privilege_type = 'CREATE'
   ) THEN
     RAISE EXCEPTION 'Falha de segurança: praiapay_audit_owner ainda possui privilégio direto CREATE em public.';
+  END IF;
+
+  -- Garante que praiapay_audit_owner não possui REFERENCES em tabelas operacionais
+  IF pg_catalog.has_any_column_privilege('praiapay_audit_owner', 'public.kiosks', 'REFERENCES')
+     OR (pg_catalog.to_regclass('public.closed_comanda_receipts') IS NOT NULL
+         AND pg_catalog.has_any_column_privilege('praiapay_audit_owner', 'public.closed_comanda_receipts', 'REFERENCES'))
+  THEN
+    RAISE EXCEPTION 'Falha de segurança: praiapay_audit_owner não deve possuir privilégio REFERENCES em public.kiosks ou public.closed_comanda_receipts.';
   END IF;
 
   -- Revoga INHERIT/SET temporários do DBA sem deixar autogrant residual

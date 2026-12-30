@@ -44,6 +44,10 @@ import {
   OPEN_ORDERS_BLOCKING_BASE_MESSAGE,
   OpenOrdersExistError,
   ClosingLockedError,
+  ClientClosingRequestRequiredError,
+  CLIENT_CLOSING_OPERATOR_REQUEST_BLOCKED_MESSAGE,
+  CLIENT_CLOSING_REQUEST_DETAIL_MESSAGE,
+  CLIENT_ZERO_CLOSING_REQUEST_REQUIRED_MESSAGE,
   POS_INVALID_PAYMENT_ENTRIES_ERROR_MESSAGE,
   POS_OVERPAYMENT_ERROR_MESSAGE,
   POS_UNDERPAYMENT_ERROR_MESSAGE,
@@ -3562,19 +3566,19 @@ operationsRouter.post('/orders/:orderId/deliver', handleOrderDeliveryConfirmatio
 
 /**
  * POST /api/comandas/request-closing
- * Solicita a conta (Cliente da comanda OU Operador do quiosque)
+ * Solicita a conta (EXCLUSIVAMENTE cliente autenticado da própria comanda)
  */
 operationsRouter.post('/comandas/request-closing', async (req: Request, res: Response) => {
-  try {
-    const {
-      kioskId,
-      umbrellaNumber,
-      peopleCount,
-      tipIncluded,
-      paymentMethod,
-      cashPct,
-    } = req.body || {};
+  const {
+    kioskId,
+    umbrellaNumber,
+    peopleCount,
+    tipIncluded,
+    paymentMethod,
+    cashPct,
+  } = req.body || {};
 
+  try {
     if (!kioskId || typeof kioskId !== 'string') {
       return res.status(400).json({ success: false, errorMessage: 'kioskId é obrigatório.' });
     }
@@ -3584,6 +3588,8 @@ operationsRouter.post('/comandas/request-closing', async (req: Request, res: Res
       return res.status(400).json({ success: false, errorMessage: 'umbrellaNumber inválido.' });
     }
 
+    const cleanKioskId = kioskId.trim();
+    const clientIp = getClientIp(req);
     const auth = await resolveAuthContext(req);
     if (auth.operatorBlock && !auth.comandaSession) {
       return res.status(auth.operatorBlock.statusCode).json({
@@ -3593,31 +3599,56 @@ operationsRouter.post('/comandas/request-closing', async (req: Request, res: Res
         ...(auth.operatorBlock.mustChangePin ? { mustChangePin: true } : {}),
       });
     }
-    const isAuthorizedOperator = auth.operatorSession && auth.operatorSession.kioskId === kioskId.trim();
-    const isAuthorizedClient = auth.comandaSession &&
-      auth.comandaSession.kioskId === kioskId.trim() &&
-      auth.comandaSession.umbrellaNumber === num;
 
-    if (!isAuthorizedOperator && !isAuthorizedClient) {
+    const isAuthorizedClient = Boolean(
+      auth.comandaSession &&
+      auth.comandaSession.kioskId === cleanKioskId &&
+      auth.comandaSession.umbrellaNumber === num
+    );
+
+    if (!isAuthorizedClient || !auth.comandaSession) {
+      if (auth.operatorSession) {
+        if (typeof operationsStorage.recordAuditLog === 'function') {
+          await operationsStorage.recordAuditLog({
+            kioskId: cleanKioskId,
+            attendantId: auth.operatorSession.attendantId || null,
+            action: 'unilateral_closing_request_blocked',
+            performedById: auth.operatorSession.attendantId || auth.operatorSession.operatorId,
+            performedByRole: auth.operatorSession.role,
+            deviceId: auth.operatorSession.deviceId,
+            clientIp,
+            details: JSON.stringify({
+              umbrellaNumber: num,
+              reason: 'operator_cannot_request_closing',
+              performedByRole: auth.operatorSession.role,
+              performedByName: auth.operatorSession.name || null,
+            }),
+          });
+        }
+        return res.status(403).json({
+          success: false,
+          errorCode: 'CLIENT_CLOSING_REQUEST_REQUIRED',
+          errorMessage: CLIENT_CLOSING_OPERATOR_REQUEST_BLOCKED_MESSAGE,
+        });
+      }
       return res.status(401).json({
         success: false,
-        errorMessage: 'Acesso não autorizado. É necessário token de comanda ou de operador para fechar a conta.',
+        errorCode: 'CLIENT_CLOSING_REQUEST_REQUIRED',
+        errorMessage: 'Acesso não autorizado. É necessário o token assinado da comanda do cliente para solicitar o fechamento.',
       });
     }
 
-    if (!isAuthorizedOperator && isAuthorizedClient && auth.comandaSession) {
-      if (
-        await respondIfCustomerRestricted(res, {
-          phoneHash: auth.comandaSession.phoneHash,
-          kioskId: auth.comandaSession.kioskId,
-          umbrellaNumber: auth.comandaSession.umbrellaNumber,
-        })
-      ) {
-        return;
-      }
+    if (
+      await respondIfCustomerRestricted(res, {
+        phoneHash: auth.comandaSession.phoneHash,
+        kioskId: auth.comandaSession.kioskId,
+        umbrellaNumber: auth.comandaSession.umbrellaNumber,
+      })
+    ) {
+      return;
     }
 
-    const activeCheck = await ensureKioskActiveForCommercialOperation(kioskId.trim());
+    const activeCheck = await ensureKioskActiveForCommercialOperation(cleanKioskId);
     if (!activeCheck.allowed) {
       return res.status(activeCheck.statusCode).json({
         success: false,
@@ -3631,20 +3662,47 @@ operationsRouter.post('/comandas/request-closing', async (req: Request, res: Res
       return res.status(400).json({ success: false, errorMessage: 'paymentMethod inválido.' });
     }
 
+    if (typeof tipIncluded !== 'boolean') {
+      return res.status(400).json({
+        success: false,
+        errorMessage: 'Informe explicitamente sua decisão sobre a taxa de serviço (10%).',
+      });
+    }
+
+    const requestDeviceId = (req.headers['x-device-id'] as string) || undefined;
+    const requestedById =
+      auth.comandaSession.phoneHash ||
+      auth.comandaSession.activeSaleId ||
+      `cliente_gs_${num}`;
+
     const updatedUmbrella = await operationsStorage.requestBillClosing({
-      kioskId: kioskId.trim(),
+      kioskId: cleanKioskId,
       umbrellaNumber: num,
       peopleCount: Number(peopleCount) || 1,
-      tipIncluded: Boolean(tipIncluded),
+      tipIncluded,
       paymentMethod,
       cashPct: typeof cashPct === 'number' ? cashPct : undefined,
+      origin: 'cliente',
+      requestedByRole: 'cliente',
+      requestedById,
+      expectedActiveSaleId: auth.comandaSession.activeSaleId || null,
+      expectedPhoneHash: auth.comandaSession.phoneHash || null,
+      deviceId: requestDeviceId,
+      clientIp,
     });
 
     return res.status(200).json({
       success: true,
-      umbrella: sanitizeUmbrellaForHttp(updatedUmbrella, { includeDeviceId: Boolean(isAuthorizedClient && !isAuthorizedOperator) }),
+      umbrella: sanitizeUmbrellaForHttp(updatedUmbrella, { includeDeviceId: true }),
     });
   } catch (err: any) {
+    if (err instanceof ClientClosingRequestRequiredError || err?.name === 'ClientClosingRequestRequiredError' || err?.errorCode === 'CLIENT_CLOSING_REQUEST_REQUIRED') {
+      return res.status(err?.statusCode || 403).json({
+        success: false,
+        errorCode: 'CLIENT_CLOSING_REQUEST_REQUIRED',
+        errorMessage: sanitizeErrorMessage(err, CLIENT_CLOSING_REQUEST_DETAIL_MESSAGE),
+      });
+    }
     if (err instanceof OpenOrdersExistError || err?.name === 'OpenOrdersExistError') {
       const openOrdersCount = Number((err as any)?.openOrdersCount) || 1;
       return res.status(409).json({
@@ -3667,13 +3725,13 @@ operationsRouter.post('/comandas/request-closing', async (req: Request, res: Res
 
 /**
  * POST /api/comandas/request-zero-consumption-closing
- * Solicitação de encerramento de comanda sem consumo pelo cliente
+ * Solicitação de encerramento de comanda sem consumo (EXCLUSIVAMENTE cliente autenticado)
  * Valida obrigatoriamente no backend se a comanda não possui nenhum pedido válido
  */
 operationsRouter.post('/comandas/request-zero-consumption-closing', async (req: Request, res: Response) => {
-  try {
-    const { kioskId, umbrellaNumber, deviceId } = req.body || {};
+  const { kioskId, umbrellaNumber, deviceId } = req.body || {};
 
+  try {
     if (!kioskId || typeof kioskId !== 'string') {
       return res.status(400).json({ success: false, errorMessage: 'kioskId é obrigatório.' });
     }
@@ -3683,6 +3741,8 @@ operationsRouter.post('/comandas/request-zero-consumption-closing', async (req: 
       return res.status(400).json({ success: false, errorMessage: 'umbrellaNumber inválido.' });
     }
 
+    const cleanKioskId = kioskId.trim();
+    const clientIp = getClientIp(req);
     const auth = await resolveAuthContext(req);
     if (auth.operatorBlock && !auth.comandaSession) {
       return res.status(auth.operatorBlock.statusCode).json({
@@ -3692,33 +3752,56 @@ operationsRouter.post('/comandas/request-zero-consumption-closing', async (req: 
         ...(auth.operatorBlock.mustChangePin ? { mustChangePin: true } : {}),
       });
     }
-    const isAuthorizedOperator = Boolean(auth.operatorSession && auth.operatorSession.kioskId === kioskId.trim());
+
     const isAuthorizedClient = Boolean(
       auth.comandaSession &&
-      auth.comandaSession.kioskId === kioskId.trim() &&
+      auth.comandaSession.kioskId === cleanKioskId &&
       auth.comandaSession.umbrellaNumber === num
     );
 
-    if (!isAuthorizedOperator && !isAuthorizedClient) {
+    if (!isAuthorizedClient || !auth.comandaSession) {
+      if (auth.operatorSession) {
+        if (typeof operationsStorage.recordAuditLog === 'function') {
+          await operationsStorage.recordAuditLog({
+            kioskId: cleanKioskId,
+            attendantId: auth.operatorSession.attendantId || null,
+            action: 'unilateral_zero_closing_request_blocked',
+            performedById: auth.operatorSession.attendantId || auth.operatorSession.operatorId,
+            performedByRole: auth.operatorSession.role,
+            deviceId: auth.operatorSession.deviceId,
+            clientIp,
+            details: JSON.stringify({
+              umbrellaNumber: num,
+              reason: 'operator_cannot_request_zero_closing',
+              performedByRole: auth.operatorSession.role,
+              performedByName: auth.operatorSession.name || null,
+            }),
+          });
+        }
+        return res.status(403).json({
+          success: false,
+          errorCode: 'CLIENT_CLOSING_REQUEST_REQUIRED',
+          errorMessage: CLIENT_CLOSING_OPERATOR_REQUEST_BLOCKED_MESSAGE,
+        });
+      }
       return res.status(401).json({
         success: false,
-        errorMessage: 'Acesso não autorizado: é necessário token da comanda para solicitar o encerramento sem consumo.',
+        errorCode: 'CLIENT_CLOSING_REQUEST_REQUIRED',
+        errorMessage: 'Acesso não autorizado: é necessário token assinado da comanda do cliente para solicitar o encerramento sem consumo.',
       });
     }
 
-    if (!isAuthorizedOperator && isAuthorizedClient && auth.comandaSession) {
-      if (
-        await respondIfCustomerRestricted(res, {
-          phoneHash: auth.comandaSession.phoneHash,
-          kioskId: auth.comandaSession.kioskId,
-          umbrellaNumber: auth.comandaSession.umbrellaNumber,
-        })
-      ) {
-        return;
-      }
+    if (
+      await respondIfCustomerRestricted(res, {
+        phoneHash: auth.comandaSession.phoneHash,
+        kioskId: auth.comandaSession.kioskId,
+        umbrellaNumber: auth.comandaSession.umbrellaNumber,
+      })
+    ) {
+      return;
     }
 
-    const activeCheck = await ensureKioskActiveForCommercialOperation(kioskId.trim());
+    const activeCheck = await ensureKioskActiveForCommercialOperation(cleanKioskId);
     if (!activeCheck.allowed) {
       return res.status(activeCheck.statusCode).json({
         success: false,
@@ -3728,18 +3811,35 @@ operationsRouter.post('/comandas/request-zero-consumption-closing', async (req: 
     }
 
     const requestDeviceId = (req.headers['x-device-id'] as string) || (deviceId ? String(deviceId) : undefined);
+    const requestedById =
+      auth.comandaSession.phoneHash ||
+      auth.comandaSession.activeSaleId ||
+      `cliente_gs_${num}`;
 
     const updatedUmbrella = await operationsStorage.requestZeroConsumptionClosing({
-      kioskId: kioskId.trim(),
+      kioskId: cleanKioskId,
       umbrellaNumber: num,
       registeredDeviceId: requestDeviceId,
+      origin: 'cliente',
+      requestedByRole: 'cliente',
+      requestedById,
+      expectedActiveSaleId: auth.comandaSession.activeSaleId || null,
+      expectedPhoneHash: auth.comandaSession.phoneHash || null,
+      clientIp,
     });
 
     return res.status(200).json({
       success: true,
-      umbrella: sanitizeUmbrellaForHttp(updatedUmbrella, { includeDeviceId: Boolean(isAuthorizedClient && !isAuthorizedOperator) }),
+      umbrella: sanitizeUmbrellaForHttp(updatedUmbrella, { includeDeviceId: true }),
     });
   } catch (err: any) {
+    if (err instanceof ClientClosingRequestRequiredError || err?.name === 'ClientClosingRequestRequiredError' || err?.errorCode === 'CLIENT_CLOSING_REQUEST_REQUIRED') {
+      return res.status(err?.statusCode || 403).json({
+        success: false,
+        errorCode: 'CLIENT_CLOSING_REQUEST_REQUIRED',
+        errorMessage: sanitizeErrorMessage(err, CLIENT_ZERO_CLOSING_REQUEST_REQUIRED_MESSAGE),
+      });
+    }
     if (err instanceof ClosingLockedError || err?.name === 'ClosingLockedError' || err?.errorCode === 'CLOSING_LOCKED') {
       return res.status(409).json({
         success: false,
@@ -3753,42 +3853,52 @@ operationsRouter.post('/comandas/request-zero-consumption-closing', async (req: 
 
 /**
  * POST /api/comandas/confirm-zero-consumption-closing
- * Quiosque confirma o encerramento de comanda sem consumo (Exige operador/atendente autenticado)
- * Libera o guarda-sol para Livre sem gerar cobrança, maquininha ou comissão
+ * Quiosque confirma o encerramento de comanda sem consumo (Exige operador/atendente autenticado + solicitação válida do cliente)
+ * A autoria é obtida EXCLUSIVAMENTE da sessão autenticada no servidor.
  */
 operationsRouter.post('/comandas/confirm-zero-consumption-closing', requireOperatorAuth, async (req: Request, res: Response) => {
-  try {
-    const { kioskId, umbrellaNumber, attendantId, attendantName, deviceId } = req.body || {};
+  const { kioskId, umbrellaNumber, closingRequestId } = req.body || {};
+  const operatorSession = (req as any).operatorSession as OperatorSessionPayload | undefined;
+  const cleanKioskId = typeof kioskId === 'string' ? kioskId.trim() : '';
+  const num = Number(umbrellaNumber);
+  const clientIp = getClientIp(req);
 
-    if (!kioskId || typeof kioskId !== 'string') {
+  try {
+    if (!operatorSession) {
+      return res.status(401).json({
+        success: false,
+        errorMessage: 'Autenticação de operador obrigatória.',
+      });
+    }
+
+    if (!cleanKioskId) {
       return res.status(400).json({ success: false, errorMessage: 'kioskId é obrigatório.' });
     }
 
-    const num = Number(umbrellaNumber);
     if (isNaN(num) || num <= 0) {
       return res.status(400).json({ success: false, errorMessage: 'umbrellaNumber inválido.' });
     }
 
-    if (!attendantId || typeof attendantId !== 'string') {
-      return res.status(400).json({ success: false, errorMessage: 'attendantId é obrigatório.' });
-    }
-
-    const operatorSession = (req as any).operatorSession;
-    if (operatorSession && operatorSession.kioskId !== kioskId.trim()) {
+    if (operatorSession.kioskId !== cleanKioskId) {
       return res.status(403).json({
         success: false,
         errorMessage: 'Acesso negado: operador não pertence a este quiosque.',
       });
     }
 
-    const requestDeviceId = (req.headers['x-device-id'] as string) || (deviceId ? String(deviceId) : undefined);
+    const sessionActorId = String(operatorSession.attendantId || operatorSession.operatorId || '').trim();
+    const sessionActorName = String(operatorSession.name || 'Operador').trim();
+    const sessionDeviceId = operatorSession.deviceId || undefined;
 
     const result = await operationsStorage.confirmZeroConsumptionClosing({
-      kioskId: kioskId.trim(),
+      kioskId: cleanKioskId,
       umbrellaNumber: num,
-      attendantId: String(attendantId).trim(),
-      attendantName: attendantName ? String(attendantName).trim() : undefined,
-      deviceId: requestDeviceId,
+      attendantId: sessionActorId,
+      attendantName: sessionActorName,
+      performedByRole: operatorSession.role,
+      deviceId: sessionDeviceId,
+      clientIp,
+      closingRequestId: typeof closingRequestId === 'string' ? closingRequestId.trim() : undefined,
     });
 
     return res.status(200).json({
@@ -3797,6 +3907,13 @@ operationsRouter.post('/comandas/confirm-zero-consumption-closing', requireOpera
       closingRecord: sanitizeZeroConsumptionForHttp(result.closingRecord),
     });
   } catch (err: any) {
+    if (err instanceof ClientClosingRequestRequiredError || err?.name === 'ClientClosingRequestRequiredError' || err?.errorCode === 'CLIENT_CLOSING_REQUEST_REQUIRED') {
+      return res.status(err?.statusCode || 403).json({
+        success: false,
+        errorCode: 'CLIENT_CLOSING_REQUEST_REQUIRED',
+        errorMessage: sanitizeErrorMessage(err, CLIENT_ZERO_CLOSING_REQUEST_REQUIRED_MESSAGE),
+      });
+    }
     return res.status(400).json({ success: false, errorMessage: sanitizeErrorMessage(err, 'Erro ao confirmar encerramento sem consumo.') });
   }
 });
@@ -3838,30 +3955,51 @@ operationsRouter.get('/comandas/zero-consumption-closings', requireOperatorFinan
 
 /**
  * POST /api/comandas/accept-closing
- * Quiosque aceita a solicitação de fechamento e despacha o garçom para o guarda-sol (Exige operador do quiosque)
+ * Quiosque aceita a solicitação de fechamento do cliente e despacha o garçom para o guarda-sol
+ * A autoria é obtida EXCLUSIVAMENTE da sessão autenticada no servidor.
  */
 operationsRouter.post('/comandas/accept-closing', requireOperatorAuth, async (req: Request, res: Response) => {
-  try {
-    const { kioskId, umbrellaNumber, attendantId, attendantName } = req.body || {};
+  const { kioskId, umbrellaNumber, closingRequestId } = req.body || {};
+  const operatorSession = (req as any).operatorSession as OperatorSessionPayload | undefined;
+  const cleanKioskId = typeof kioskId === 'string' ? kioskId.trim() : '';
+  const num = Number(umbrellaNumber);
+  const clientIp = getClientIp(req);
 
-    if (!kioskId || typeof kioskId !== 'string') {
+  try {
+    if (!operatorSession) {
+      return res.status(401).json({
+        success: false,
+        errorMessage: 'Autenticação de operador obrigatória.',
+      });
+    }
+
+    if (!cleanKioskId) {
       return res.status(400).json({ success: false, errorMessage: 'kioskId é obrigatório.' });
     }
 
-    const num = Number(umbrellaNumber);
+    if (operatorSession.kioskId !== cleanKioskId) {
+      return res.status(403).json({
+        success: false,
+        errorMessage: 'Acesso negado: operador não pertence a este quiosque.',
+      });
+    }
+
     if (isNaN(num) || num <= 0) {
       return res.status(400).json({ success: false, errorMessage: 'umbrellaNumber inválido.' });
     }
 
-    if (!attendantId || typeof attendantId !== 'string') {
-      return res.status(400).json({ success: false, errorMessage: 'attendantId é obrigatório.' });
-    }
+    const sessionActorId = String(operatorSession.attendantId || operatorSession.operatorId || '').trim();
+    const sessionActorName = String(operatorSession.name || 'Operador').trim();
 
     const updatedUmbrella = await operationsStorage.acceptBillClosing({
-      kioskId: kioskId.trim(),
+      kioskId: cleanKioskId,
       umbrellaNumber: num,
-      attendantId: String(attendantId).trim(),
-      attendantName: attendantName ? String(attendantName).trim() : undefined,
+      attendantId: sessionActorId,
+      attendantName: sessionActorName,
+      performedByRole: operatorSession.role,
+      deviceId: operatorSession.deviceId,
+      clientIp,
+      closingRequestId: typeof closingRequestId === 'string' ? closingRequestId.trim() : undefined,
     });
 
     return res.status(200).json({
@@ -3869,6 +4007,13 @@ operationsRouter.post('/comandas/accept-closing', requireOperatorAuth, async (re
       umbrella: sanitizeUmbrellaForHttp(updatedUmbrella, { includeDeviceId: false }),
     });
   } catch (err: any) {
+    if (err instanceof ClientClosingRequestRequiredError || err?.name === 'ClientClosingRequestRequiredError' || err?.errorCode === 'CLIENT_CLOSING_REQUEST_REQUIRED') {
+      return res.status(err?.statusCode || 403).json({
+        success: false,
+        errorCode: 'CLIENT_CLOSING_REQUEST_REQUIRED',
+        errorMessage: sanitizeErrorMessage(err, CLIENT_CLOSING_REQUEST_DETAIL_MESSAGE),
+      });
+    }
     if (err instanceof OpenOrdersExistError || err?.name === 'OpenOrdersExistError') {
       const openOrdersCount = Number((err as any)?.openOrdersCount) || 1;
       return res.status(409).json({
@@ -3952,7 +4097,7 @@ operationsRouter.post('/comandas/cancel-closing', async (req: Request, res: Resp
       (req.headers['x-device-id'] as string) ||
       auth.operatorSession?.deviceId ||
       (typeof req.body?.deviceId === 'string' ? req.body.deviceId : undefined);
-    const clientIp = req.ip || req.socket?.remoteAddress;
+    const clientIp = getClientIp(req);
 
     const updatedUmbrella = await operationsStorage.cancelBillClosing({
       kioskId: cleanKioskId,
@@ -3986,11 +4131,26 @@ operationsRouter.post('/comandas/cancel-closing', async (req: Request, res: Resp
 
 /**
  * POST /api/comandas/finalize
- * Quiosque finaliza a comanda após conferência na maquininha física (Operador do Quiosque)
+ * Quiosque finaliza a comanda após solicitação prévia válida do cliente e conferência na maquininha física
  */
 operationsRouter.post('/comandas/finalize', requireOperatorAuth, async (req: Request, res: Response) => {
+  const authSession = (req as any).operatorSession as OperatorSessionPayload | undefined;
+  const {
+    kioskId,
+    umbrellaNumber,
+    paymentEntries,
+    posAmountReceived,
+    posDifference,
+    subtotal,
+    tipAmount,
+    totalAmount,
+    closingRequestId,
+  } = req.body || {};
+  const cleanKioskId = typeof kioskId === 'string' ? kioskId.trim() : '';
+  const num = Number(umbrellaNumber);
+  const clientIp = getClientIp(req);
+
   try {
-    const authSession = (req as any).operatorSession;
     if (!authSession) {
       return res.status(401).json({
         success: false,
@@ -3998,23 +4158,12 @@ operationsRouter.post('/comandas/finalize', requireOperatorAuth, async (req: Req
       });
     }
 
-    const {
-      kioskId,
-      umbrellaNumber,
-      paymentEntries,
-      posAmountReceived,
-      posDifference,
-      subtotal,
-      tipAmount,
-      totalAmount,
-    } = req.body || {};
-
-    if (!kioskId || typeof kioskId !== 'string') {
+    if (!cleanKioskId) {
       return res.status(400).json({ success: false, errorMessage: 'kioskId é obrigatório.' });
     }
 
     // Validação estrita de escopo: o token deve pertencer exatamente ao quiosque administrado
-    if (authSession.kioskId !== kioskId.trim()) {
+    if (authSession.kioskId !== cleanKioskId) {
       return res.status(403).json({
         success: false,
         errorMessage: 'Acesso negado: o token informado não pertence ao quiosque que está sendo administrado.',
@@ -4029,7 +4178,6 @@ operationsRouter.post('/comandas/finalize', requireOperatorAuth, async (req: Req
       });
     }
 
-    const num = Number(umbrellaNumber);
     if (isNaN(num) || num <= 0) {
       return res.status(400).json({ success: false, errorMessage: 'umbrellaNumber inválido.' });
     }
@@ -4086,7 +4234,7 @@ operationsRouter.post('/comandas/finalize', requireOperatorAuth, async (req: Req
     }
 
     const result = await operationsStorage.finalizeBillClosing({
-      kioskId: kioskId.trim(),
+      kioskId: cleanKioskId,
       umbrellaNumber: num,
       paymentEntries,
       posAmountReceived: typeof posAmountReceived === 'number' ? posAmountReceived : undefined,
@@ -4096,7 +4244,10 @@ operationsRouter.post('/comandas/finalize', requireOperatorAuth, async (req: Req
       providedTotalAmount: typeof totalAmount === 'number' ? totalAmount : undefined,
       closedByAttendantId: authSession.attendantId || authSession.operatorId,
       closedByAttendantName: authSession.name || 'Atendente',
+      closedByRole: authSession.role,
       closedByDeviceId: authSession.deviceId,
+      clientIp,
+      closingRequestId: typeof closingRequestId === 'string' ? closingRequestId.trim() : undefined,
     });
 
     return res.status(200).json({
@@ -4105,6 +4256,13 @@ operationsRouter.post('/comandas/finalize', requireOperatorAuth, async (req: Req
       umbrella: sanitizeUmbrellaForHttp(result.umbrella, { includeDeviceId: false }),
     });
   } catch (err: any) {
+    if (err instanceof ClientClosingRequestRequiredError || err?.name === 'ClientClosingRequestRequiredError' || err?.errorCode === 'CLIENT_CLOSING_REQUEST_REQUIRED') {
+      return res.status(err?.statusCode || 403).json({
+        success: false,
+        errorCode: 'CLIENT_CLOSING_REQUEST_REQUIRED',
+        errorMessage: sanitizeErrorMessage(err, CLIENT_CLOSING_REQUEST_DETAIL_MESSAGE),
+      });
+    }
     if (err instanceof OpenOrdersExistError || err?.name === 'OpenOrdersExistError') {
       const openOrdersCount = Number((err as any)?.openOrdersCount) || 1;
       return res.status(409).json({

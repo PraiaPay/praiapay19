@@ -17,9 +17,11 @@ import {
 import { KioskProfile, UmbrellaSession, OrderItemEntry } from '../../data/kiosksData';
 import { formatOrderTime } from '../../utils/brazilTime';
 import {
+  CLIENT_CLOSING_REQUEST_REQUIRED_MESSAGE,
   formatOpenOrdersClosingErrorMessage,
   isBillableOrderStatus,
   isOpenOrderStatus,
+  isValidClientBillClosingUi,
 } from '../../server/utils/financialMath';
 import { getSessionScopedOrders, matchesUmbrellaNumber } from '../../utils/clientOrderSelectors';
 
@@ -68,8 +70,9 @@ export const KioskComandaDetailsScreen: React.FC<KioskComandaDetailsScreenProps>
   };
 
   const isFree = umbrella.status === 'Livre';
-  const isClosing = Boolean(umbrella.billClosing);
-  const closingStatus = umbrella.billClosing?.status;
+  const hasValidClientClosing = isValidClientBillClosingUi(umbrella.billClosing);
+  const isClosing = hasValidClientClosing;
+  const closingStatus = hasValidClientClosing ? umbrella.billClosing?.status : undefined;
 
   // Filtra todos os pedidos da sessão ativa deste guarda-sol
   const sessionOrders: OrderItemEntry[] = isFree
@@ -334,6 +337,23 @@ export const KioskComandaDetailsScreen: React.FC<KioskComandaDetailsScreenProps>
             <span className="leading-snug">{openOrdersBlockMessage}</span>
           </div>
         )}
+        {!isFree && !hasValidClientClosing && (
+          <div
+            data-testid="kiosk-awaiting-client-closing-notice"
+            role="status"
+            className="p-3.5 rounded-2xl bg-sky-50 border-2 border-sky-300 text-sky-950 text-xs font-bold flex items-start gap-2.5"
+          >
+            <Clock className="w-4 h-4 text-sky-700 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <span className="block font-black leading-snug">
+                {CLIENT_CLOSING_REQUEST_REQUIRED_MESSAGE}
+              </span>
+              <span className="block font-medium text-sky-900 leading-snug">
+                Você pode conferir os itens e valores da conta, mas a finalização só será liberada após o cliente solicitar o fechamento pelo aplicativo.
+              </span>
+            </div>
+          </div>
+        )}
         {isClosing ? (
           <button
             type="button"
@@ -356,20 +376,11 @@ export const KioskComandaDetailsScreen: React.FC<KioskComandaDetailsScreenProps>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <button
               type="button"
-              disabled={hasOpenOrders}
               onClick={() => onStartConferencia(umbrella.umbrellaNumber)}
-              className={`min-h-[48px] py-3 px-4 rounded-2xl text-xs sm:text-sm font-black flex items-center justify-center gap-2 shadow-2xs transition-all ${
-                hasOpenOrders
-                  ? 'bg-slate-200 text-slate-400 cursor-not-allowed shadow-none'
-                  : 'bg-sky-600 hover:bg-sky-500 text-white active:scale-95 cursor-pointer'
-              }`}
+              className="min-h-[48px] py-3 px-4 rounded-2xl text-xs sm:text-sm font-black flex items-center justify-center gap-2 shadow-2xs transition-all bg-sky-600 hover:bg-sky-500 text-white active:scale-95 cursor-pointer"
             >
               <Receipt className="w-5 h-5" />
-              <span>
-                {hasOpenOrders
-                  ? `Aguarde ${openOrders.length} ${openOrders.length === 1 ? 'pedido' : 'pedidos'}`
-                  : 'Conferir Conta'}
-              </span>
+              <span>Conferir Conta</span>
             </button>
 
             {onReleaseUmbrella && (

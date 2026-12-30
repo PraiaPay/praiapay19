@@ -173,6 +173,10 @@ function buildTestKioskForWizard(overrides?: Partial<KioskProfile>): KioskProfil
         spendingLimit: 500,
         checkInTime: '11:00',
         billClosing: {
+          requestId: 'req_close_pos_wizard_5',
+          origin: 'cliente',
+          requestedByRole: 'cliente',
+          closingType: 'consumo',
           requestedAt: '13:00',
           subtotal: 100.0,
           tipIncluded: true,

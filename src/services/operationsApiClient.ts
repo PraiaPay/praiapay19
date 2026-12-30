@@ -1660,8 +1660,7 @@ export class OperationsApiClient {
     paymentMethod: BillClosingRequest['paymentMethod'];
     cashPct?: number;
   }): Promise<ApiResult<UmbrellaSession>> {
-    const token = this.getComandaToken(data.kioskId, data.umbrellaNumber) ||
-                  this.getOperatorToken(data.kioskId);
+    const token = this.getComandaToken(data.kioskId, data.umbrellaNumber);
 
     const headers: Record<string, string> = {};
     if (token) headers['Authorization'] = `Bearer ${token}`;
@@ -1759,8 +1758,7 @@ export class OperationsApiClient {
     umbrellaNumber: number;
     deviceId?: string;
   }): Promise<ApiResult<UmbrellaSession>> {
-    const token = this.getComandaToken(data.kioskId, data.umbrellaNumber) ||
-                  this.getOperatorToken(data.kioskId);
+    const token = this.getComandaToken(data.kioskId, data.umbrellaNumber);
 
     const headers: Record<string, string> = {};
     if (token) headers['Authorization'] = `Bearer ${token}`;
@@ -1779,6 +1777,7 @@ export class OperationsApiClient {
       return {
         success: false,
         errorMessage: res.errorMessage || 'Falha ao solicitar encerramento sem consumo.',
+        errorCode: res.errorCode,
         statusCode: res.statusCode,
       };
     }
@@ -1816,6 +1815,8 @@ export class OperationsApiClient {
       return {
         success: false,
         errorMessage: res.errorMessage || 'Falha ao confirmar encerramento sem consumo.',
+        errorCode: res.errorCode,
+        openOrdersCount: res.openOrdersCount,
         statusCode: res.statusCode,
       };
     }
@@ -1964,6 +1965,7 @@ export class OperationsApiClient {
     subtotal?: number;
     tipAmount?: number;
     totalAmount?: number;
+    closingRequestId?: string;
   }): Promise<ApiResult<{ umbrella: UmbrellaSession; alreadyFinalized: boolean }>> {
     if (!data.kioskId || typeof data.kioskId !== 'string') {
       return {

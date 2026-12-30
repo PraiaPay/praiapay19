@@ -18,6 +18,8 @@ import {
   PosPaymentModality,
 } from '../../data/kiosksData';
 import {
+  CLIENT_CLOSING_REQUEST_DETAIL_MESSAGE,
+  CLIENT_CLOSING_REQUEST_REQUIRED_MESSAGE,
   calculateSubtotal,
   calculateServiceFee,
   addMoney,
@@ -29,6 +31,7 @@ import {
   formatOpenOrdersClosingErrorMessage,
   isBillableOrderStatus,
   isOpenOrderStatus,
+  isValidClientBillClosingUi,
   POS_UNDERPAYMENT_ERROR_MESSAGE,
   POS_OVERPAYMENT_ERROR_MESSAGE,
 } from '../../server/utils/financialMath';
@@ -97,6 +100,9 @@ export const KioskConferenciaWizard: React.FC<KioskConferenciaWizardProps> = ({
     securityCode: '',
   };
   const req = umbrella.billClosing;
+  const hasValidClientClosing = isValidClientBillClosingUi(req, {
+    expectedClosingType: 'consumo',
+  });
 
   // Calcula subtotal real dos produtos da sessão ativa excluindo pedidos negados, cancelados e arquivados
   const sessionOrders = getSessionScopedOrders(activeKiosk?.orders, umbrella);
@@ -212,6 +218,10 @@ export const KioskConferenciaWizard: React.FC<KioskConferenciaWizardProps> = ({
   // Avança para a Etapa 3 somente após confirmação positiva do backend
   const handleProceedToFinalization = async () => {
     if (isFinalizing) return;
+    if (!hasValidClientClosing) {
+      setErrorMessage(CLIENT_CLOSING_REQUEST_DETAIL_MESSAGE);
+      return;
+    }
     if (hasOpenOrders) {
       setErrorMessage(openOrdersBlockMessage);
       return;
@@ -334,6 +344,23 @@ export const KioskConferenciaWizard: React.FC<KioskConferenciaWizardProps> = ({
         {/* ===================================================================== */}
         {step === 1 && (
           <div className="flex flex-col space-y-2.5 pb-1">
+            {!hasValidClientClosing && (
+              <div
+                data-testid="wizard-client-closing-required-block"
+                role="alert"
+                className="p-3 bg-sky-100 rounded-2xl border-2 border-sky-400 text-xs font-bold text-sky-950 flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 text-sky-800 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <span className="block font-black leading-snug">
+                    {CLIENT_CLOSING_REQUEST_REQUIRED_MESSAGE}
+                  </span>
+                  <span className="block font-medium text-sky-900 leading-snug">
+                    Modo consulta: o encerramento e o registro do pagamento serão liberados somente após o cliente solicitar o fechamento pelo aplicativo PraiaPay Cliente.
+                  </span>
+                </div>
+              </div>
+            )}
             {hasOpenOrders && (
               <div
                 data-testid="wizard-open-orders-closing-block"
@@ -773,9 +800,9 @@ export const KioskConferenciaWizard: React.FC<KioskConferenciaWizardProps> = ({
             </button>
             <button
               type="button"
-              disabled={!isExactMatch || Boolean(editingEntryId) || hasOpenOrders}
+              disabled={!hasValidClientClosing || !isExactMatch || Boolean(editingEntryId) || hasOpenOrders}
               onClick={() => {
-                if (!isExactMatch || editingEntryId || hasOpenOrders) return;
+                if (!hasValidClientClosing || !isExactMatch || editingEntryId || hasOpenOrders) return;
                 setStep(2);
               }}
               className="min-h-[46px] py-2.5 px-3 bg-sky-700 hover:bg-sky-600 text-white rounded-xl text-sm font-black flex items-center justify-center gap-1 transition-all shadow-md active:scale-[0.98] cursor-pointer disabled:bg-slate-200 disabled:text-slate-600 disabled:border-2 disabled:border-slate-300 disabled:shadow-none disabled:cursor-not-allowed"
@@ -798,7 +825,7 @@ export const KioskConferenciaWizard: React.FC<KioskConferenciaWizardProps> = ({
             </button>
             <button
               type="button"
-              disabled={isFinalizing || !isExactMatch}
+              disabled={isFinalizing || !hasValidClientClosing || !isExactMatch}
               onClick={handleProceedToFinalization}
               className="min-h-[46px] py-2.5 px-3 bg-emerald-700 hover:bg-emerald-600 text-white rounded-xl text-sm font-black flex items-center justify-center gap-1.5 transition-all shadow-md active:scale-[0.98] cursor-pointer disabled:bg-slate-200 disabled:text-slate-600 disabled:border-2 disabled:border-slate-300 disabled:shadow-none disabled:cursor-not-allowed"
             >

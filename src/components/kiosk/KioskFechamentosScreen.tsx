@@ -14,8 +14,10 @@ import {
 } from 'lucide-react';
 import { KioskProfile, UmbrellaSession } from '../../data/kiosksData';
 import {
+  CLIENT_CLOSING_REQUEST_REQUIRED_MESSAGE,
   formatOpenOrdersClosingErrorMessage,
   isOpenOrderStatus,
+  isValidClientBillClosingUi,
 } from '../../server/utils/financialMath';
 import { getSessionScopedOrders } from '../../utils/clientOrderSelectors';
 
@@ -132,6 +134,9 @@ export const KioskFechamentosScreen: React.FC<KioskFechamentosScreenProps> = ({
             const req = u.billClosing!;
             const isZeroClosing = req.closingType === 'sem_consumo' || req.paymentMethod === 'sem_consumo';
             const isEnRoute = req.status === 'aceito_em_deslocamento';
+            const hasValidClientClosing = isValidClientBillClosingUi(req, {
+              expectedClosingType: isZeroClosing ? 'sem_consumo' : 'consumo',
+            });
             const openOrders = getSessionScopedOrders(activeKiosk?.orders, u).filter((o) =>
               isOpenOrderStatus(o.status)
             );
@@ -224,6 +229,16 @@ export const KioskFechamentosScreen: React.FC<KioskFechamentosScreenProps> = ({
 
                 {/* Botões de Ação Grandes (Área de toque de pelo menos 48px) */}
                 <div className="pt-2 border-t-2 border-slate-200 space-y-2">
+                  {!hasValidClientClosing && (
+                    <div
+                      data-testid={`fechamento-client-closing-required-${u.umbrellaNumber}`}
+                      role="alert"
+                      className="p-2.5 bg-sky-100 border-2 border-sky-400 rounded-xl text-xs font-bold text-sky-950 flex items-start gap-2"
+                    >
+                      <AlertTriangle className="w-4 h-4 text-sky-800 shrink-0 mt-0.5" />
+                      <span className="leading-snug">{CLIENT_CLOSING_REQUEST_REQUIRED_MESSAGE}</span>
+                    </div>
+                  )}
                   {hasOpenOrders && (
                     <div
                       data-testid={`fechamento-open-orders-block-${u.umbrellaNumber}`}
@@ -270,15 +285,16 @@ export const KioskFechamentosScreen: React.FC<KioskFechamentosScreenProps> = ({
 
                       <button
                         type="button"
-                        disabled={hasOpenOrders}
+                        disabled={hasOpenOrders || !hasValidClientClosing}
                         onClick={() => {
+                          if (!hasValidClientClosing) return;
                           const attId = currentAttendantId || (attendants[0]?.id ?? 'attendant-default');
                           if (onConfirmZeroConsumptionClosing) {
                             onConfirmZeroConsumptionClosing(u.umbrellaNumber, attId);
                           }
                         }}
                         className={`min-h-[48px] w-full py-3 px-4 rounded-xl text-sm sm:text-base font-black flex items-center justify-center gap-2 transition-all shadow-xs ${
-                          hasOpenOrders
+                          hasOpenOrders || !hasValidClientClosing
                             ? 'bg-slate-200 text-slate-700 border-2 border-slate-300 cursor-not-allowed shadow-none'
                             : 'bg-indigo-700 hover:bg-indigo-800 text-white active:scale-[0.98] cursor-pointer'
                         }`}
@@ -301,10 +317,13 @@ export const KioskFechamentosScreen: React.FC<KioskFechamentosScreenProps> = ({
 
                       <button
                         type="button"
-                        disabled={hasOpenOrders}
-                        onClick={() => onStartConferencia(u.umbrellaNumber)}
+                        disabled={hasOpenOrders || !hasValidClientClosing}
+                        onClick={() => {
+                          if (!hasValidClientClosing) return;
+                          onStartConferencia(u.umbrellaNumber);
+                        }}
                         className={`min-h-[48px] w-full py-3 px-4 rounded-xl text-sm sm:text-base font-black flex items-center justify-center gap-2 shadow-xs transition-all ${
-                          hasOpenOrders
+                          hasOpenOrders || !hasValidClientClosing
                             ? 'bg-slate-200 text-slate-700 border-2 border-slate-300 cursor-not-allowed shadow-none'
                             : 'bg-emerald-700 hover:bg-emerald-600 text-white active:scale-[0.98] cursor-pointer'
                         }`}
@@ -344,10 +363,13 @@ export const KioskFechamentosScreen: React.FC<KioskFechamentosScreenProps> = ({
 
                       <button
                         type="button"
-                        disabled={availableAttendants.length === 0 || hasOpenOrders}
-                        onClick={() => onAcceptClosing(u.umbrellaNumber, currentAttendantId)}
+                        disabled={availableAttendants.length === 0 || hasOpenOrders || !hasValidClientClosing}
+                        onClick={() => {
+                          if (!hasValidClientClosing) return;
+                          onAcceptClosing(u.umbrellaNumber, currentAttendantId);
+                        }}
                         className={`min-h-[48px] w-full py-3 px-4 rounded-xl text-sm sm:text-base font-black flex items-center justify-center gap-2 transition-all shadow-xs ${
-                          availableAttendants.length > 0 && !hasOpenOrders
+                          availableAttendants.length > 0 && !hasOpenOrders && hasValidClientClosing
                             ? 'bg-amber-500 hover:bg-amber-600 text-slate-950 border-2 border-amber-700 active:scale-[0.98] cursor-pointer animate-pulse'
                             : 'bg-slate-200 text-slate-700 border-2 border-slate-300 cursor-not-allowed'
                         }`}

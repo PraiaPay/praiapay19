@@ -445,7 +445,7 @@ async function run() {
       'Pedido existente deve permanecer acessível ao atendente!'
     );
 
-    // Atendente passa pela autorização e atinge a regra normal de negócio (OPEN_ORDERS_EXIST, não 403)
+    // Atendente NÃO pode solicitar fechamento em nome do cliente (403 CLIENT_CLOSING_REQUEST_REQUIRED)
     const opCloseReqRes = await fetch(`${baseUrl}/comandas/request-closing`, {
       method: 'POST',
       headers: {
@@ -462,10 +462,10 @@ async function run() {
     const opCloseReqJson = await opCloseReqRes.json();
     assert.equal(
       opCloseReqRes.status,
-      409,
-      `Atendente não pode ser bloqueado por restrição de cliente (recebeu ${opCloseReqRes.status}): ${JSON.stringify(opCloseReqJson)}`
+      403,
+      `Atendente não pode solicitar fechamento em nome do cliente (recebeu ${opCloseReqRes.status}): ${JSON.stringify(opCloseReqJson)}`
     );
-    assert.equal(opCloseReqJson.errorCode, 'OPEN_ORDERS_EXIST');
+    assert.equal(opCloseReqJson.errorCode, 'CLIENT_CLOSING_REQUEST_REQUIRED');
 
     // Enquanto o cliente bloqueado recebe 403 CUSTOMER_BLOCKED antes de qualquer regra de negócio
     const clientCloseReq = await fetch(`${baseUrl}/comandas/request-closing`, {

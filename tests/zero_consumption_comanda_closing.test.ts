@@ -321,7 +321,7 @@ async function runZeroConsumptionComandaTests() {
     assert.equal(reqZeroFailData1.success, false, 'Deve recusar encerramento sem consumo');
     assert.match(reqZeroFailData1.errorMessage, /pedidos.*registrados/i);
 
-    // Tentativa direta no endpoint de confirmação DEVE FALHAR
+    // Tentativa direta no endpoint de confirmação DEVE FALHAR (403 sem solicitação prévia do cliente)
     const confirmFail1 = await fetch(`${baseUrl}/api/comandas/confirm-zero-consumption-closing`, {
       method: 'POST',
       headers: {
@@ -337,9 +337,10 @@ async function runZeroConsumptionComandaTests() {
       }),
     });
     const confirmFailData1 = await confirmFail1.json();
+    assert.equal(confirmFail1.status, 403, 'Confirmação sem solicitação prévia do cliente deve retornar 403');
     assert.equal(confirmFailData1.success, false, 'Confirmação deve ser rejeitada pelo backend');
-    assert.match(confirmFailData1.errorMessage, /pedidos/i);
-    console.log('✔ Testes 2 e 3 passaram: Bloqueio intransponível com pedidos em Aguardando Aceite.');
+    assert.equal(confirmFailData1.errorCode, 'CLIENT_CLOSING_REQUEST_REQUIRED');
+    console.log('✔ Testes 2 e 3 passaram: Bloqueio intransponível com pedidos em Aguardando Aceite e sem solicitação do cliente.');
 
     // -------------------------------------------------------------------------
     // CENÁRIO 4: Bloqueio com pedido em Aceite · Preparando

@@ -649,6 +649,210 @@ export class ClosingLockedError extends Error {
   }
 }
 
+export const CLIENT_CLOSING_REQUEST_REQUIRED_MESSAGE =
+  'Aguardando solicitação de fechamento pelo cliente';
+
+export const CLIENT_CLOSING_REQUEST_DETAIL_MESSAGE =
+  'Aguardando solicitação de fechamento pelo cliente. Somente o cliente pode iniciar o encerramento da comanda pelo aplicativo PraiaPay Cliente.';
+
+export const CLIENT_ZERO_CLOSING_REQUEST_REQUIRED_MESSAGE =
+  'Aguardando solicitação de encerramento sem consumo pelo cliente. Somente o cliente pode iniciar este encerramento pelo aplicativo PraiaPay Cliente.';
+
+export const CLIENT_CLOSING_OPERATOR_REQUEST_BLOCKED_MESSAGE =
+  'Ação bloqueada: atendentes, supervisores, gerentes e proprietários não podem solicitar fechamento em nome do cliente.';
+
+export class ClientClosingRequestRequiredError extends Error {
+  public readonly statusCode: 400 | 403 | 409;
+  public readonly errorCode = 'CLIENT_CLOSING_REQUEST_REQUIRED';
+  public readonly reason: string;
+
+  constructor(
+    reason: string,
+    message?: string,
+    statusCode: 400 | 403 | 409 = 403
+  ) {
+    super(message || CLIENT_CLOSING_REQUEST_DETAIL_MESSAGE);
+    this.name = 'ClientClosingRequestRequiredError';
+    this.reason = reason;
+    this.statusCode = statusCode;
+  }
+}
+
+export const CLIENT_ACTIVE_CLOSING_STATUS_SET = new Set<string>([
+  'solicitado',
+  'aceito_em_deslocamento',
+]);
+
+export function isValidClientBillClosingUi(
+  billClosing: Record<string, any> | null | undefined,
+  options?: { expectedClosingType?: 'consumo' | 'sem_consumo' }
+): boolean {
+  if (!billClosing || typeof billClosing !== 'object') return false;
+  const status = typeof billClosing.status === 'string' ? billClosing.status.trim() : '';
+  if (!CLIENT_ACTIVE_CLOSING_STATUS_SET.has(status)) return false;
+  if (billClosing.origin !== 'cliente' || billClosing.requestedByRole !== 'cliente') return false;
+  const requestId = typeof billClosing.requestId === 'string' ? billClosing.requestId.trim() : '';
+  if (!requestId) return false;
+  const isZero = billClosing.closingType === 'sem_consumo' || billClosing.paymentMethod === 'sem_consumo';
+  if (options?.expectedClosingType === 'sem_consumo') {
+    return billClosing.closingType === 'sem_consumo' && billClosing.paymentMethod === 'sem_consumo';
+  }
+  if (options?.expectedClosingType === 'consumo') {
+    return !isZero && typeof billClosing.tipIncluded === 'boolean';
+  }
+  return true;
+}
+
+export function validateClientBillClosingSnapshot(params: {
+  rawBillClosing: unknown;
+  kioskId: string;
+  umbrellaNumber: number;
+  activeSaleId?: string | null;
+  phoneHash?: string | null;
+  expectedClosingType: 'consumo' | 'sem_consumo';
+  expectedRequestId?: string;
+}): { valid: true; closing: Record<string, any> } | { valid: false; reason: string; message: string; statusCode: 403 | 409 } {
+  const defaultMsg =
+    params.expectedClosingType === 'sem_consumo'
+      ? CLIENT_ZERO_CLOSING_REQUEST_REQUIRED_MESSAGE
+      : CLIENT_CLOSING_REQUEST_DETAIL_MESSAGE;
+
+  if (params.rawBillClosing === null || params.rawBillClosing === undefined || params.rawBillClosing === '') {
+    return { valid: false, reason: 'missing_request', message: defaultMsg, statusCode: 403 };
+  }
+
+  let parsed: any = null;
+  try {
+    parsed = typeof params.rawBillClosing === 'string'
+      ? JSON.parse(params.rawBillClosing)
+      : params.rawBillClosing;
+  } catch {
+    return { valid: false, reason: 'invalid_json', message: defaultMsg, statusCode: 409 };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { valid: false, reason: 'invalid_payload', message: defaultMsg, statusCode: 409 };
+  }
+
+  const status = typeof parsed.status === 'string' ? parsed.status.trim() : '';
+  if (!CLIENT_ACTIVE_CLOSING_STATUS_SET.has(status)) {
+    return {
+      valid: false,
+      reason: status ? `invalid_status:${status}` : 'missing_status',
+      message:
+        status === 'cobrado_concluido' || status === 'encerrado_sem_consumo'
+          ? 'Esta solicitação de fechamento já foi utilizada e não pode ser reutilizada.'
+          : defaultMsg,
+      statusCode: 409,
+    };
+  }
+
+  if (parsed.origin !== 'cliente' || parsed.requestedByRole !== 'cliente') {
+    return {
+      valid: false,
+      reason: 'invalid_origin',
+      message: defaultMsg,
+      statusCode: 403,
+    };
+  }
+
+  const requestId = typeof parsed.requestId === 'string' ? parsed.requestId.trim() : '';
+  if (!requestId) {
+    return {
+      valid: false,
+      reason: 'missing_request_id',
+      message: defaultMsg,
+      statusCode: 403,
+    };
+  }
+
+  if (params.expectedRequestId && params.expectedRequestId.trim() && requestId !== params.expectedRequestId.trim()) {
+    return {
+      valid: false,
+      reason: 'request_id_mismatch',
+      message: 'A solicitação de fechamento informada não corresponde à solicitação ativa desta comanda.',
+      statusCode: 409,
+    };
+  }
+
+  const reqKioskId = typeof parsed.kioskId === 'string' ? parsed.kioskId.trim() : '';
+  if (!reqKioskId || reqKioskId !== params.kioskId.trim()) {
+    return {
+      valid: false,
+      reason: 'kiosk_mismatch',
+      message: 'A solicitação de fechamento não pertence a este quiosque.',
+      statusCode: 403,
+    };
+  }
+
+  const reqUmbrella = Number(parsed.umbrellaNumber);
+  if (!Number.isFinite(reqUmbrella) || reqUmbrella !== Number(params.umbrellaNumber)) {
+    return {
+      valid: false,
+      reason: 'umbrella_mismatch',
+      message: 'A solicitação de fechamento não pertence a este guarda-sol.',
+      statusCode: 403,
+    };
+  }
+
+  const currentSaleId = params.activeSaleId ? String(params.activeSaleId).trim() : '';
+  const reqSaleId = parsed.activeSaleId ? String(parsed.activeSaleId).trim() : '';
+  if (currentSaleId || reqSaleId) {
+    if (!currentSaleId || !reqSaleId || currentSaleId !== reqSaleId) {
+      return {
+        valid: false,
+        reason: 'sale_mismatch',
+        message: 'A solicitação de fechamento não pertence à comanda ativa atual.',
+        statusCode: 409,
+      };
+    }
+  }
+
+  const currentPhoneHash = params.phoneHash ? String(params.phoneHash).trim() : '';
+  const reqPhoneHash = parsed.phoneHash ? String(parsed.phoneHash).trim() : '';
+  if (currentPhoneHash || reqPhoneHash) {
+    if (!currentPhoneHash || !reqPhoneHash || currentPhoneHash !== reqPhoneHash) {
+      return {
+        valid: false,
+        reason: 'phone_mismatch',
+        message: 'A solicitação de fechamento não pertence ao cliente titular desta comanda.',
+        statusCode: 403,
+      };
+    }
+  }
+
+  const isZeroClosing = parsed.closingType === 'sem_consumo' || parsed.paymentMethod === 'sem_consumo';
+  if (params.expectedClosingType === 'sem_consumo') {
+    if (parsed.closingType !== 'sem_consumo' || parsed.paymentMethod !== 'sem_consumo') {
+      return {
+        valid: false,
+        reason: 'closing_type_mismatch',
+        message: CLIENT_ZERO_CLOSING_REQUEST_REQUIRED_MESSAGE,
+        statusCode: 409,
+      };
+    }
+  } else {
+    if (isZeroClosing) {
+      return {
+        valid: false,
+        reason: 'closing_type_mismatch',
+        message: CLIENT_CLOSING_REQUEST_DETAIL_MESSAGE,
+        statusCode: 409,
+      };
+    }
+    if (typeof parsed.tipIncluded !== 'boolean') {
+      return {
+        valid: false,
+        reason: 'missing_tip_decision',
+        message: CLIENT_CLOSING_REQUEST_DETAIL_MESSAGE,
+        statusCode: 409,
+      };
+    }
+  }
+
+  return { valid: true, closing: parsed };
+}
+
 /**
  * Resolve o percentual de comissão configurado para o quiosque.
  * - Honra percentuais válidos cadastrados em `kiosks.commission_percentage` (0 a 100).

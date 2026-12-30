@@ -231,6 +231,13 @@ export interface RequestBillClosingParams {
   tipIncluded: boolean;
   paymentMethod: 'card_100' | 'hybrid' | 'cash_attempt';
   cashPct?: number;
+  origin?: 'cliente' | string;
+  requestedByRole?: 'cliente' | string;
+  requestedById?: string;
+  expectedActiveSaleId?: string | null;
+  expectedPhoneHash?: string | null;
+  deviceId?: string;
+  clientIp?: string;
 }
 
 export interface RequestZeroConsumptionClosingParams {
@@ -238,6 +245,12 @@ export interface RequestZeroConsumptionClosingParams {
   umbrellaNumber: number;
   customerPhone?: string;
   registeredDeviceId?: string;
+  origin?: 'cliente' | string;
+  requestedByRole?: 'cliente' | string;
+  requestedById?: string;
+  expectedActiveSaleId?: string | null;
+  expectedPhoneHash?: string | null;
+  clientIp?: string;
 }
 
 export interface ConfirmZeroConsumptionClosingParams {
@@ -245,7 +258,10 @@ export interface ConfirmZeroConsumptionClosingParams {
   umbrellaNumber: number;
   attendantId: string;
   attendantName?: string;
+  performedByRole?: string;
   deviceId?: string;
+  clientIp?: string;
+  closingRequestId?: string;
 }
 
 export interface AuthorizedDeviceRecord {
@@ -308,7 +324,10 @@ export interface FinalizeBillClosingParams {
   providedTotalAmount?: number;
   closedByAttendantId?: string;
   closedByAttendantName?: string;
+  closedByRole?: string;
   closedByDeviceId?: string;
+  clientIp?: string;
+  closingRequestId?: string;
 }
 
 export interface DailyCashClosingEntry {
@@ -369,6 +388,10 @@ export interface AcceptBillClosingParams {
   umbrellaNumber: number;
   attendantId: string;
   attendantName?: string;
+  performedByRole?: string;
+  deviceId?: string;
+  clientIp?: string;
+  closingRequestId?: string;
 }
 
 export interface CancelBillClosingParams {

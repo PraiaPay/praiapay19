@@ -144,6 +144,10 @@ async function runTests() {
         limitMode: 'total',
         spendingLimit: 300,
         billClosing: {
+          requestId: 'req_close_ui_open_orders_4',
+          origin: 'cliente',
+          requestedByRole: 'cliente',
+          closingType: 'consumo',
           requestedAt: '12:10',
           subtotal: 60.0,
           tipIncluded: true,
@@ -399,6 +403,9 @@ async function runTests() {
 
     // Tentativa de burlar chamando diretamente /accept-closing e /finalize mesmo com snapshot forjado em DB
     const rawDbBypass = new DatabaseSync(testDbPath);
+    const umbrellaRowBypass = rawDbBypass
+      .prepare('SELECT active_sale_id, phone_hash FROM umbrellas WHERE kiosk_id = ? AND umbrella_number = 1')
+      .get(kioskId) as any;
     rawDbBypass
       .prepare('UPDATE umbrellas SET bill_closing = ? WHERE kiosk_id = ? AND umbrella_number = 1')
       .run(
@@ -416,6 +423,43 @@ async function runTests() {
         kioskId
       );
     rawDbBypass.close();
+
+    const forgedMissingOriginRes = await apiClient.finalizeBillClosing({
+      kioskId,
+      umbrellaNumber: 1,
+      paymentEntries: [{ modality: 'pix', amount: 110.0 }],
+      posAmountReceived: 110.0,
+    });
+    assert.equal(forgedMissingOriginRes.success, false);
+    assert.equal(forgedMissingOriginRes.statusCode, 403);
+    assert.equal(forgedMissingOriginRes.errorCode, 'CLIENT_CLOSING_REQUEST_REQUIRED');
+
+    const rawDbValidClientSnapshot = new DatabaseSync(testDbPath);
+    rawDbValidClientSnapshot
+      .prepare('UPDATE umbrellas SET bill_closing = ? WHERE kiosk_id = ? AND umbrella_number = 1')
+      .run(
+        JSON.stringify({
+          requestId: 'req_close_test_open_orders_bypass',
+          origin: 'cliente',
+          requestedByRole: 'cliente',
+          requestedAt: '12:15',
+          kioskId,
+          umbrellaNumber: 1,
+          activeSaleId: umbrellaRowBypass?.active_sale_id || undefined,
+          phoneHash: umbrellaRowBypass?.phone_hash || undefined,
+          closingType: 'consumo',
+          subtotal: 100,
+          tipIncluded: true,
+          tipAmount: 10,
+          totalAmount: 110,
+          peopleCount: 2,
+          amountPerPerson: 55,
+          paymentMethod: 'card_100',
+          status: 'solicitado',
+        }),
+        kioskId
+      );
+    rawDbValidClientSnapshot.close();
 
     const acceptBypassRes = await apiClient.acceptBillClosing({
       kioskId,

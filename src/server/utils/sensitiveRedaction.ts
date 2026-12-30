@@ -275,7 +275,19 @@ export function sanitizeUmbrellaForHttp(
     limitMode: umbrella.limitMode,
     spendingLimit: umbrella.spendingLimit,
     checkInTime: umbrella.checkInTime,
-    ...(umbrella.billClosing ? { billClosing: umbrella.billClosing } : {}),
+    ...(umbrella.billClosing
+      ? {
+          billClosing: (() => {
+            const {
+              phoneHash: _ph,
+              registeredDeviceId: _rd,
+              requestedById: _rid,
+              ...safeBillClosing
+            } = umbrella.billClosing;
+            return safeBillClosing;
+          })(),
+        }
+      : {}),
     ...(umbrella.activeSaleId ? { activeSaleId: umbrella.activeSaleId } : {}),
     customerPhoneVerified: Boolean(umbrella.customerPhoneVerified),
     customerEmailVerified: Boolean(umbrella.customerEmailVerified),

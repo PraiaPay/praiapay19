@@ -165,6 +165,9 @@ import {
   isOpenOrderStatus,
   OpenOrdersExistError,
   ClosingLockedError,
+  ClientClosingRequestRequiredError,
+  CLIENT_CLOSING_OPERATOR_REQUEST_BLOCKED_MESSAGE,
+  validateClientBillClosingSnapshot,
   isBillClosingLockedStatus,
   resolveKioskCommissionPercentage,
   calculateMonthlyBillingEligibleAt,
@@ -3905,7 +3908,53 @@ export class PostgresOperationsStorage implements IOperationsStorage {
   }
 
   public async requestBillClosing(params: RequestBillClosingParams): Promise<UmbrellaSession> {
-    const { kioskId, umbrellaNumber, peopleCount, tipIncluded, paymentMethod, cashPct } = params;
+    const {
+      kioskId,
+      umbrellaNumber,
+      peopleCount,
+      tipIncluded,
+      paymentMethod,
+      cashPct,
+      origin,
+      requestedByRole,
+      requestedById,
+      expectedActiveSaleId,
+      expectedPhoneHash,
+      deviceId,
+      clientIp,
+    } = params;
+
+    if (
+      (origin !== undefined && origin !== 'cliente') ||
+      (requestedByRole !== undefined && requestedByRole !== 'cliente')
+    ) {
+      await this.recordAuditLog({
+        kioskId,
+        action: 'unilateral_closing_request_blocked',
+        performedById: requestedById || String(requestedByRole || 'operador'),
+        performedByRole: String(requestedByRole || origin || 'operador'),
+        deviceId,
+        clientIp,
+        details: JSON.stringify({
+          umbrellaNumber,
+          reason: 'operator_cannot_request_closing',
+          performedByRole: String(requestedByRole || origin || 'operador'),
+        }),
+      });
+      throw new ClientClosingRequestRequiredError(
+        'operator_forbidden',
+        CLIENT_CLOSING_OPERATOR_REQUEST_BLOCKED_MESSAGE,
+        403
+      );
+    }
+
+    if (typeof tipIncluded !== 'boolean') {
+      throw new ClientClosingRequestRequiredError(
+        'missing_tip_decision',
+        'Informe explicitamente sua decisão sobre a taxa de serviço (10%).',
+        400
+      );
+    }
 
     return this.runInTransaction(async (client) => {
       const umbrellaRes = await client.query(
@@ -3915,6 +3964,26 @@ export class PostgresOperationsStorage implements IOperationsStorage {
       const umbrellaRow = umbrellaRes.rows[0];
       if (!umbrellaRow || umbrellaRow.status === 'Livre') {
         throw new Error('Não há comanda aberta para este guarda-sol.');
+      }
+
+      if (expectedActiveSaleId !== undefined && expectedActiveSaleId !== null) {
+        if (String(umbrellaRow.active_sale_id || '') !== String(expectedActiveSaleId)) {
+          throw new ClientClosingRequestRequiredError(
+            'sale_mismatch',
+            'A sessão da comanda não corresponde à comanda ativa deste guarda-sol.',
+            409
+          );
+        }
+      }
+
+      if (expectedPhoneHash !== undefined && expectedPhoneHash !== null) {
+        if (String(umbrellaRow.phone_hash || '') !== String(expectedPhoneHash)) {
+          throw new ClientClosingRequestRequiredError(
+            'phone_mismatch',
+            'A sessão do cliente não corresponde ao titular desta comanda.',
+            403
+          );
+        }
       }
 
       if (umbrellaRow.bill_closing) {
@@ -3950,9 +4019,24 @@ export class PostgresOperationsStorage implements IOperationsStorage {
       const totalAmount = addMoney(subtotal, tipAmount);
       const safePeople = Math.max(1, peopleCount);
       const amountPerPerson = divideMoney(totalAmount, safePeople);
+      const now = Date.now();
+      const requestId = `req_close_${crypto.randomUUID()}`;
+      const resolvedPhoneHash = umbrellaRow.phone_hash || this.computePhoneHash(umbrellaRow.customer_phone) || null;
+      const resolvedRequestedById =
+        requestedById || resolvedPhoneHash || umbrellaRow.active_sale_id || `cliente_gs_${umbrellaNumber}`;
 
       const billClosing: BillClosingRequest = {
-        requestedAt: getBrazilTimeStr(),
+        requestId,
+        origin: 'cliente',
+        requestedByRole: 'cliente',
+        requestedById: resolvedRequestedById,
+        requestedAt: getBrazilTimeStr(now),
+        requestedAtMs: now,
+        kioskId,
+        umbrellaNumber,
+        activeSaleId: umbrellaRow.active_sale_id || null,
+        phoneHash: resolvedPhoneHash,
+        registeredDeviceId: umbrellaRow.registered_device_id || null,
         subtotal,
         tipIncluded,
         tipAmount,
@@ -3960,15 +4044,38 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         peopleCount: safePeople,
         amountPerPerson,
         paymentMethod,
+        closingType: 'consumo',
         cashPct,
         status: 'solicitado',
       };
 
-      const now = Date.now();
       await client.query(
         'UPDATE umbrellas SET bill_closing = $1, updated_at = $2 WHERE kiosk_id = $3 AND umbrella_number = $4',
         [JSON.stringify(billClosing), now, kioskId, umbrellaNumber]
       );
+
+      await this.recordAuditLogWithClient(client, {
+        kioskId,
+        attendantId: null,
+        action: 'bill_closing_requested',
+        performedById: resolvedRequestedById,
+        performedByRole: 'cliente',
+        deviceId: deviceId || umbrellaRow.registered_device_id || undefined,
+        clientIp,
+        details: JSON.stringify({
+          requestId,
+          origin: 'cliente',
+          requestedByRole: 'cliente',
+          umbrellaNumber,
+          activeSaleId: umbrellaRow.active_sale_id || null,
+          subtotal,
+          tipIncluded,
+          tipAmount,
+          totalAmount,
+          peopleCount: safePeople,
+          paymentMethod,
+        }),
+      });
 
       const updatedRes = await client.query(
         'SELECT * FROM umbrellas WHERE kiosk_id = $1 AND umbrella_number = $2',
@@ -3979,9 +4086,10 @@ export class PostgresOperationsStorage implements IOperationsStorage {
   }
 
   public async acceptBillClosing(params: AcceptBillClosingParams): Promise<UmbrellaSession> {
-    const { kioskId, umbrellaNumber, attendantId, attendantName } = params;
+    const { kioskId, umbrellaNumber, attendantId, attendantName, performedByRole, deviceId, clientIp, closingRequestId } = params;
 
-    return this.runInTransaction(async (client) => {
+    try {
+      return await this.runInTransaction(async (client) => {
       const umbrellaRes = await client.query(
         'SELECT * FROM umbrellas WHERE kiosk_id = $1 AND umbrella_number = $2 FOR UPDATE',
         [kioskId, umbrellaNumber]
@@ -3992,24 +4100,47 @@ export class PostgresOperationsStorage implements IOperationsStorage {
       }
 
       if (!umbrellaRow.bill_closing) {
-        throw new Error('Não há solicitação de fechamento pendente para esta comanda.');
+        throw new ClientClosingRequestRequiredError('missing_request');
       }
 
-      let billClosingObj: any = {};
+      let rawClosingObj: any = {};
       try {
-        billClosingObj = typeof umbrellaRow.bill_closing === 'string'
+        rawClosingObj = typeof umbrellaRow.bill_closing === 'string'
           ? JSON.parse(umbrellaRow.bill_closing)
           : (umbrellaRow.bill_closing || {});
       } catch {
-        throw new Error('Erro ao processar estado de fechamento da comanda.');
+        throw new ClientClosingRequestRequiredError('invalid_json');
       }
 
       if (
-        billClosingObj.status === 'cobrado_concluido' ||
-        billClosingObj.status === 'encerrado_sem_consumo'
+        rawClosingObj.status === 'cobrado_concluido' ||
+        rawClosingObj.status === 'encerrado_sem_consumo'
       ) {
-        throw new ClosingLockedError(billClosingObj.status, 'Esta comanda já foi encerrada e cobrada.');
+        throw new ClosingLockedError(rawClosingObj.status, 'Esta comanda já foi encerrada e cobrada.');
       }
+
+      const detectedClosingType: 'consumo' | 'sem_consumo' =
+        rawClosingObj.closingType === 'sem_consumo' || rawClosingObj.paymentMethod === 'sem_consumo'
+          ? 'sem_consumo'
+          : 'consumo';
+
+      const closingCheck = validateClientBillClosingSnapshot({
+        rawBillClosing: umbrellaRow.bill_closing,
+        kioskId,
+        umbrellaNumber,
+        activeSaleId: umbrellaRow.active_sale_id,
+        phoneHash: umbrellaRow.phone_hash,
+        expectedClosingType: detectedClosingType,
+        expectedRequestId: closingRequestId,
+      });
+      if (!closingCheck.valid) {
+        throw new ClientClosingRequestRequiredError(
+          closingCheck.reason,
+          closingCheck.message,
+          closingCheck.statusCode
+        );
+      }
+      const billClosingObj = closingCheck.closing;
 
       // Aceitação é atômica e definitiva: se já foi aceita, preserva exatamente a decisão e o snapshot financeiro bloqueados
       if (billClosingObj.status === 'aceito_em_deslocamento') {
@@ -4029,8 +4160,9 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         }
       }
 
+      const resolvedRole = performedByRole || 'operador';
       const acceptedAtStr = billClosingObj.acceptedAt || getBrazilTimeStr();
-      const updatedBillClosing = {
+      const updatedBillClosing: Record<string, any> = {
         ...billClosingObj,
         status: 'aceito_em_deslocamento',
         locked: true,
@@ -4038,6 +4170,8 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         attendantId,
         attendantName: resolvedName || 'Atendente',
         acceptedAt: acceptedAtStr,
+        acceptedByOperatorId: attendantId,
+        acceptedByRole: resolvedRole,
         estimatedMinutes: billClosingObj.estimatedMinutes || 2,
       };
 
@@ -4052,8 +4186,14 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         attendantId: attendantId || null,
         action: 'accept_bill_closing_locked',
         performedById: attendantId || 'operador',
-        performedByRole: 'operador',
+        performedByRole: resolvedRole,
+        deviceId,
+        clientIp,
         details: JSON.stringify({
+          requestId: billClosingObj.requestId,
+          origin: billClosingObj.origin,
+          performedByRole: resolvedRole,
+          acceptedByName: resolvedName || 'Atendente',
           umbrellaNumber,
           subtotal: updatedBillClosing.subtotal,
           tipIncluded: Boolean(updatedBillClosing.tipIncluded),
@@ -4069,7 +4209,27 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         [kioskId, umbrellaNumber]
       );
       return this.mapRowToUmbrella(updatedRes.rows[0]);
-    });
+      });
+    } catch (err: any) {
+      if (err instanceof ClientClosingRequestRequiredError || err?.errorCode === 'CLIENT_CLOSING_REQUEST_REQUIRED') {
+        await this.recordAuditLog({
+          kioskId,
+          attendantId: attendantId || null,
+          action: 'unilateral_closing_accept_blocked',
+          performedById: attendantId || undefined,
+          performedByRole: performedByRole || undefined,
+          deviceId: deviceId || undefined,
+          clientIp: clientIp || undefined,
+          details: JSON.stringify({
+            umbrellaNumber,
+            reason: err?.reason || 'missing_client_request',
+            performedByRole: performedByRole || null,
+            performedByName: attendantName || null,
+          }),
+        }).catch(() => undefined);
+      }
+      throw err;
+    }
   }
 
   public async cancelBillClosing(params: CancelBillClosingParams): Promise<UmbrellaSession> {
@@ -4118,18 +4278,22 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         [now, kioskId, umbrellaNumber]
       );
 
+      const resolvedRole = params.performedByRole || (params.canceledByClient !== false ? 'cliente' : 'operador');
       await this.recordAuditLogWithClient(client, {
         kioskId,
         attendantId: null,
         action: 'cancel_bill_closing',
         performedById: params.performedByOperatorId || (params.canceledByClient !== false ? 'cliente' : 'operador'),
-        performedByRole: params.performedByRole || (params.canceledByClient !== false ? 'cliente' : 'operador'),
+        performedByRole: resolvedRole,
         deviceId: params.deviceId,
         clientIp: params.clientIp,
         details: JSON.stringify({
+          requestId: billClosingObj.requestId || null,
+          origin: billClosingObj.origin || null,
+          performedByRole: resolvedRole,
           umbrellaNumber,
           previousStatus: billClosingObj.status || 'solicitado',
-          closingType: billClosingObj.closingType || 'normal',
+          closingType: billClosingObj.closingType || 'consumo',
           canceledByClient: params.canceledByClient !== false,
         }),
       });
@@ -4154,10 +4318,14 @@ export class PostgresOperationsStorage implements IOperationsStorage {
       providedTotalAmount,
       closedByAttendantId,
       closedByAttendantName,
+      closedByRole,
       closedByDeviceId,
+      clientIp,
+      closingRequestId,
     } = params;
 
-    return this.runInTransaction(async (client) => {
+    try {
+      return await this.runInTransaction(async (client) => {
       const umbrellaRes = await client.query(
         'SELECT * FROM umbrellas WHERE kiosk_id = $1 AND umbrella_number = $2 FOR UPDATE',
         [kioskId, umbrellaNumber]
@@ -4171,11 +4339,26 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         return { umbrella: this.mapRowToUmbrella(umbrellaRow), alreadyFinalized: true };
       }
 
-      await this.assertNoOpenOrdersForComanda(client, kioskId, umbrellaNumber, umbrellaRow.active_sale_id);
+      // Validação obrigatória e atômica da solicitação prévia originada pelo cliente
+      const closingCheck = validateClientBillClosingSnapshot({
+        rawBillClosing: umbrellaRow.bill_closing,
+        kioskId,
+        umbrellaNumber,
+        activeSaleId: umbrellaRow.active_sale_id,
+        phoneHash: umbrellaRow.phone_hash,
+        expectedClosingType: 'consumo',
+        expectedRequestId: closingRequestId,
+      });
+      if (!closingCheck.valid) {
+        throw new ClientClosingRequestRequiredError(
+          closingCheck.reason,
+          closingCheck.message,
+          closingCheck.statusCode
+        );
+      }
+      const existingBill = closingCheck.closing;
 
-      const existingBill = typeof umbrellaRow.bill_closing === 'string'
-        ? JSON.parse(umbrellaRow.bill_closing)
-        : (umbrellaRow.bill_closing || null);
+      await this.assertNoOpenOrdersForComanda(client, kioskId, umbrellaNumber, umbrellaRow.active_sale_id);
 
       // Revalida pedidos ativos e recalcula subtotal oficial no momento exato da finalização
       // Exclui estritamente pedidos negados, cancelados, estornados ou arquivados e mantém os 10% fora da base comissionável
@@ -4194,7 +4377,7 @@ export class PostgresOperationsStorage implements IOperationsStorage {
           quantity: Number(o.quantity),
         }))
       );
-      const tipIncludedBool = existingBill ? Boolean(existingBill.tipIncluded) : false;
+      const tipIncludedBool = Boolean(existingBill.tipIncluded);
       const tipAmount = calculateServiceFee(subtotal, tipIncludedBool);
       const totalAmount = addMoney(subtotal, tipAmount);
 
@@ -4275,13 +4458,19 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         kioskId,
         attendantId: closedByAttendantId || null,
         deviceId: closedByDeviceId || undefined,
+        clientIp,
         action: 'bill_closed_finalized',
         performedById: closedByAttendantId || 'atendente',
+        performedByRole: closedByRole || 'atendente',
         details: JSON.stringify({
+          requestId: existingBill.requestId,
+          origin: existingBill.origin,
+          performedByRole: closedByRole || 'atendente',
           umbrellaNumber,
           closedByAttendantName: closedByAttendantName || null,
           closedByDeviceId: closedByDeviceId || null,
           subtotal,
+          tipIncluded: tipIncludedBool,
           tipAmount,
           commissionPercentage: commissionPct,
           commissionDue,
@@ -4311,20 +4500,19 @@ export class PostgresOperationsStorage implements IOperationsStorage {
       const peopleCount = Math.max(1, Number(existingBill?.peopleCount || umbrellaRow.people_count || 1));
       const amountPerPerson = divideMoney(totalAmount, peopleCount);
       const tipIncluded = existingBill ? (existingBill.tipIncluded ? 1 : 0) : 0;
-      const validatedBillClosingJson = existingBill
-        ? JSON.stringify({
-            ...existingBill,
-            subtotal,
-            tipIncluded: tipIncludedBool,
-            tipAmount,
-            totalAmount,
-            peopleCount,
-            amountPerPerson,
-            paymentMethod: summaryPaymentMethod,
-            paymentEntries: normalizedEntries,
-            status: 'cobrado_concluido',
-          })
-        : null;
+      const validatedBillClosingJson = JSON.stringify({
+        ...existingBill,
+        subtotal,
+        tipIncluded: tipIncludedBool,
+        tipAmount,
+        totalAmount,
+        peopleCount,
+        amountPerPerson,
+        paymentMethod: summaryPaymentMethod,
+        paymentEntries: normalizedEntries,
+        status: 'cobrado_concluido',
+        consumedAt: now,
+      });
 
       await client.query(
         `INSERT INTO closed_comanda_receipts (
@@ -4486,7 +4674,27 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         [kioskId, umbrellaNumber]
       );
       return { umbrella: this.mapRowToUmbrella(freedRes.rows[0]), alreadyFinalized: false };
-    });
+      });
+    } catch (err: any) {
+      if (err instanceof ClientClosingRequestRequiredError || err?.errorCode === 'CLIENT_CLOSING_REQUEST_REQUIRED') {
+        await this.recordAuditLog({
+          kioskId,
+          attendantId: closedByAttendantId || null,
+          action: 'unilateral_closing_finalize_blocked',
+          performedById: closedByAttendantId || undefined,
+          performedByRole: closedByRole || undefined,
+          deviceId: closedByDeviceId || undefined,
+          clientIp: clientIp || undefined,
+          details: JSON.stringify({
+            umbrellaNumber,
+            reason: err?.reason || 'missing_client_request',
+            performedByRole: closedByRole || null,
+            performedByName: closedByAttendantName || null,
+          }),
+        }).catch(() => undefined);
+      }
+      throw err;
+    }
   }
 
   private parsePaymentBreakdownJson(raw: unknown): PosPaymentEntry[] | undefined {
@@ -4868,7 +5076,41 @@ export class PostgresOperationsStorage implements IOperationsStorage {
   }
 
   public async requestZeroConsumptionClosing(params: RequestZeroConsumptionClosingParams): Promise<UmbrellaSession> {
-    const { kioskId, umbrellaNumber, customerPhone, registeredDeviceId } = params;
+    const {
+      kioskId,
+      umbrellaNumber,
+      registeredDeviceId,
+      origin,
+      requestedByRole,
+      requestedById,
+      expectedActiveSaleId,
+      expectedPhoneHash,
+      clientIp,
+    } = params;
+
+    if (
+      (origin !== undefined && origin !== 'cliente') ||
+      (requestedByRole !== undefined && requestedByRole !== 'cliente')
+    ) {
+      await this.recordAuditLog({
+        kioskId,
+        action: 'unilateral_zero_closing_request_blocked',
+        performedById: requestedById || String(requestedByRole || 'operador'),
+        performedByRole: String(requestedByRole || origin || 'operador'),
+        deviceId: registeredDeviceId,
+        clientIp,
+        details: JSON.stringify({
+          umbrellaNumber,
+          reason: 'operator_cannot_request_zero_closing',
+          performedByRole: String(requestedByRole || origin || 'operador'),
+        }),
+      });
+      throw new ClientClosingRequestRequiredError(
+        'operator_forbidden',
+        CLIENT_CLOSING_OPERATOR_REQUEST_BLOCKED_MESSAGE,
+        403
+      );
+    }
 
     return this.runInTransaction(async (client) => {
       const umbrellaRes = await client.query(
@@ -4879,6 +5121,26 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         throw new Error('Não há comanda aberta para este guarda-sol.');
       }
       const umbrellaRow = umbrellaRes.rows[0];
+
+      if (expectedActiveSaleId !== undefined && expectedActiveSaleId !== null) {
+        if (String(umbrellaRow.active_sale_id || '') !== String(expectedActiveSaleId)) {
+          throw new ClientClosingRequestRequiredError(
+            'sale_mismatch',
+            'A sessão da comanda não corresponde à comanda ativa deste guarda-sol.',
+            409
+          );
+        }
+      }
+
+      if (expectedPhoneHash !== undefined && expectedPhoneHash !== null) {
+        if (String(umbrellaRow.phone_hash || '') !== String(expectedPhoneHash)) {
+          throw new ClientClosingRequestRequiredError(
+            'phone_mismatch',
+            'A sessão do cliente não corresponde ao titular desta comanda.',
+            403
+          );
+        }
+      }
 
       if (registeredDeviceId && umbrellaRow.registered_device_id && umbrellaRow.registered_device_id !== registeredDeviceId) {
         throw new Error('Acesso negado: a comanda pertence a outro aparelho/cliente.');
@@ -4914,8 +5176,24 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         }
       }
 
+      const now = Date.now();
+      const requestId = `req_zclose_${crypto.randomUUID()}`;
+      const resolvedPhoneHash = umbrellaRow.phone_hash || this.computePhoneHash(umbrellaRow.customer_phone) || null;
+      const resolvedRequestedById =
+        requestedById || resolvedPhoneHash || umbrellaRow.active_sale_id || `cliente_gs_${umbrellaNumber}`;
+
       const billClosing: BillClosingRequest = {
-        requestedAt: getBrazilTimeStr(),
+        requestId,
+        origin: 'cliente',
+        requestedByRole: 'cliente',
+        requestedById: resolvedRequestedById,
+        requestedAt: getBrazilTimeStr(now),
+        requestedAtMs: now,
+        kioskId,
+        umbrellaNumber,
+        activeSaleId: umbrellaRow.active_sale_id || null,
+        phoneHash: resolvedPhoneHash,
+        registeredDeviceId: umbrellaRow.registered_device_id || null,
         subtotal: 0,
         tipIncluded: false,
         tipAmount: 0,
@@ -4927,7 +5205,6 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         status: 'solicitado',
       };
 
-      const now = Date.now();
       const updatedRes = await client.query(
         `UPDATE umbrellas 
          SET bill_closing = $1, updated_at = $2
@@ -4936,14 +5213,31 @@ export class PostgresOperationsStorage implements IOperationsStorage {
         [JSON.stringify(billClosing), now, kioskId, umbrellaNumber]
       );
 
+      await this.recordAuditLogWithClient(client, {
+        kioskId,
+        deviceId: registeredDeviceId || umbrellaRow.registered_device_id || undefined,
+        clientIp,
+        action: 'zero_consumption_closing_requested',
+        performedById: resolvedRequestedById,
+        performedByRole: 'cliente',
+        details: JSON.stringify({
+          requestId,
+          origin: 'cliente',
+          requestedByRole: 'cliente',
+          umbrellaNumber,
+          activeSaleId: umbrellaRow.active_sale_id || null,
+        }),
+      });
+
       return this.mapRowToUmbrella(updatedRes.rows[0]);
     });
   }
 
   public async confirmZeroConsumptionClosing(params: ConfirmZeroConsumptionClosingParams): Promise<{ umbrella: UmbrellaSession; closingRecord: ZeroConsumptionClosingRecord }> {
-    const { kioskId, umbrellaNumber, attendantId, attendantName, deviceId } = params;
+    const { kioskId, umbrellaNumber, attendantId, attendantName, performedByRole, deviceId, clientIp, closingRequestId } = params;
 
-    return this.runInTransaction(async (client) => {
+    try {
+      return await this.runInTransaction(async (client) => {
       const umbrellaRes = await client.query(
         'SELECT * FROM umbrellas WHERE kiosk_id = $1 AND umbrella_number = $2 FOR UPDATE',
         [kioskId, umbrellaNumber]
@@ -4955,6 +5249,25 @@ export class PostgresOperationsStorage implements IOperationsStorage {
       if (umbrellaRow.status === 'Livre') {
         throw new Error('O guarda-sol já está liberado.');
       }
+
+      // Validação obrigatória e atômica da solicitação prévia sem consumo originada pelo cliente
+      const closingCheck = validateClientBillClosingSnapshot({
+        rawBillClosing: umbrellaRow.bill_closing,
+        kioskId,
+        umbrellaNumber,
+        activeSaleId: umbrellaRow.active_sale_id,
+        phoneHash: umbrellaRow.phone_hash,
+        expectedClosingType: 'sem_consumo',
+        expectedRequestId: closingRequestId,
+      });
+      if (!closingCheck.valid) {
+        throw new ClientClosingRequestRequiredError(
+          closingCheck.reason,
+          closingCheck.message,
+          closingCheck.statusCode
+        );
+      }
+      const existingBill = closingCheck.closing;
 
       const validOrdersRes = await client.query(
         `SELECT COUNT(*) as count FROM orders
@@ -5005,6 +5318,25 @@ export class PostgresOperationsStorage implements IOperationsStorage {
           now,
         ]
       );
+
+      await this.recordAuditLogWithClient(client, {
+        kioskId,
+        attendantId,
+        deviceId,
+        clientIp,
+        action: 'zero_consumption_closing_confirmed',
+        performedById: attendantId,
+        performedByRole: performedByRole || 'operador',
+        details: JSON.stringify({
+          requestId: existingBill.requestId,
+          origin: existingBill.origin,
+          performedByRole: performedByRole || 'operador',
+          umbrellaNumber,
+          confirmedByAttendantName: resolvedName || 'Atendente',
+          reason: 'Encerrada sem consumo',
+          totalAmount: 0,
+        }),
+      });
 
       await client.query(
         `UPDATE umbrellas 
@@ -5089,7 +5421,27 @@ export class PostgresOperationsStorage implements IOperationsStorage {
       );
 
       return { umbrella: this.mapRowToUmbrella(freedRes.rows[0]), closingRecord };
-    });
+      });
+    } catch (err: any) {
+      if (err instanceof ClientClosingRequestRequiredError || err?.errorCode === 'CLIENT_CLOSING_REQUEST_REQUIRED') {
+        await this.recordAuditLog({
+          kioskId,
+          attendantId: attendantId || null,
+          action: 'unilateral_zero_closing_confirm_blocked',
+          performedById: attendantId || undefined,
+          performedByRole: performedByRole || undefined,
+          deviceId: deviceId || undefined,
+          clientIp: clientIp || undefined,
+          details: JSON.stringify({
+            umbrellaNumber,
+            reason: err?.reason || 'missing_client_request',
+            performedByRole: performedByRole || null,
+            performedByName: attendantName || null,
+          }),
+        }).catch(() => undefined);
+      }
+      throw err;
+    }
   }
 
   public async getZeroConsumptionClosing(params: {

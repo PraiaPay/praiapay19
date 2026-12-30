@@ -286,7 +286,17 @@ export interface FinancialReportSummary {
 }
 
 export interface BillClosingRequest {
+  requestId?: string;
+  origin?: 'cliente';
+  requestedByRole?: 'cliente';
+  requestedById?: string;
   requestedAt: string;
+  requestedAtMs?: number;
+  kioskId?: string;
+  umbrellaNumber?: number;
+  activeSaleId?: string | null;
+  phoneHash?: string | null;
+  registeredDeviceId?: string | null;
   subtotal: number;
   tipIncluded: boolean;
   tipAmount: number;
@@ -301,6 +311,8 @@ export interface BillClosingRequest {
   attendantName?: string;
   attendantId?: string;
   acceptedAt?: string;
+  acceptedByOperatorId?: string;
+  acceptedByRole?: string;
   locked?: boolean;
   lockedAt?: string;
   estimatedMinutes?: number;
@@ -309,6 +321,7 @@ export interface BillClosingRequest {
   posReconciled?: boolean;
   posDifference?: number; // totalAmount - posAmountReceived
   finalizedAt?: string;
+  consumedAt?: number;
 }
 
 export interface ZeroConsumptionClosingRecord {

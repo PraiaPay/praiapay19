@@ -28,17 +28,25 @@
 --     `DB_HOST` + `DB_USER`, o CLI usa `credentialScope = 'standard'`; se essa
 --     credencial for `praiapay_app`, a migração 019 será corretamente bloqueada.
 -- - Estratégia recomendada de privilégios mínimos (operação separada autorizada):
---   * Manter o runtime HTTP exclusivamente com `praiapay_app` (menor privilégio).
---   * Pré-criar `praiapay_audit_owner` como DBA (`postgres`/`cloudsqlsuperuser`) e
---     conceder apenas `ADMIN OPTION` (com `INHERIT FALSE, SET FALSE`) ao migrador
---     IAM `praiapay-migrator@gen-lang-client-0181329874.iam` — assim o migrador NÃO
---     precisa de `SUPERUSER` nem de `CREATEROLE` permanente.
---   * Conceder `CREATE` (e `WITH GRANT OPTION` apenas para a janela da migração) no
---     schema `public`, revogando ao término.
---   * Pré-requisito separado para `praiapay_app` (NÃO executado por esta migração):
+--   * Manter o runtime HTTP exclusivamente com `praiapay_app` (menor privilégio) e
+--     manter `praiapay_app` como proprietária de `public.schema_migrations` e
+--     `public.comanda_payment_entries` (sem transferência de ownership).
+--   * Pré-criar `praiapay_audit_owner` como DBA (`postgres`/`cloudsqlsuperuser`),
+--     conceder `USAGE` em `public` diretamente a ela e conceder apenas
+--     `ADMIN OPTION` (com `INHERIT FALSE, SET FALSE`) ao migrador IAM
+--     `praiapay-migrator@gen-lang-client-0181329874.iam` — assim o migrador NÃO
+--     precisa de `SUPERUSER` nem de `CREATEROLE`/`CREATEDB`.
+--   * Durante a janela da migração (e revogar imediatamente após):
+--     - `GRANT praiapay_app TO "<migrador>" WITH INHERIT TRUE, SET FALSE;`
+--       (permite alterar `comanda_payment_entries` e ler/gravar `schema_migrations`
+--        mantendo `current_user`/`session_user` = migrador e sem herdar
+--        `CREATEROLE`/`CREATEDB`, que não são herdáveis no PostgreSQL).
+--     - `GRANT CREATE ON SCHEMA public TO "<migrador>" WITH GRANT OPTION;`
+--       (sem alterar privilégios globais de `PUBLIC` ou de outras roles).
+--   * Pré-requisito separado recomendado para `praiapay_app` (NÃO executado aqui):
 --       ALTER ROLE praiapay_app NOCREATEROLE NOCREATEDB;
 --     (Obrigatório em PostgreSQL <= 15, onde `CREATEROLE` permite alterar
---      `praiapay_audit_owner`; fortemente recomendado em PostgreSQL >= 16.)
+--      `praiapay_audit_owner`; recomendado em PostgreSQL >= 16 como defesa em profundidade.)
 --
 -- GARANTIAS DE SEGURANÇA, INTEGRIDADE E IDEMPOTÊNCIA ESTRUTURAL:
 -- 1. Todos os objetos são explicitamente qualificados no schema `public`.
@@ -490,31 +498,43 @@ BEGIN
       v_fk_total_count;
   END IF;
 
-  -- 1.3 Adiciona colunas de snapshot financeiro (centavos nascem como BIGINT para evitar overflow de 32 bits)
-  ALTER TABLE public.comanda_payment_entries
-    ADD COLUMN IF NOT EXISTS fee_percentage NUMERIC(5, 2) NOT NULL DEFAULT 0;
-  ALTER TABLE public.comanda_payment_entries
-    ADD COLUMN IF NOT EXISTS fee_amount NUMERIC(12, 2) NOT NULL DEFAULT 0;
-  ALTER TABLE public.comanda_payment_entries
-    ADD COLUMN IF NOT EXISTS fee_amount_cents BIGINT NOT NULL DEFAULT 0;
-  ALTER TABLE public.comanda_payment_entries
-    ADD COLUMN IF NOT EXISTS net_amount NUMERIC(12, 2) NOT NULL DEFAULT 0;
-  ALTER TABLE public.comanda_payment_entries
-    ADD COLUMN IF NOT EXISTS net_amount_cents BIGINT NOT NULL DEFAULT 0;
-  ALTER TABLE public.comanda_payment_entries
-    ADD COLUMN IF NOT EXISTS payment_status VARCHAR(24) NOT NULL DEFAULT 'confirmado';
-  ALTER TABLE public.comanda_payment_entries
-    ADD COLUMN IF NOT EXISTS transaction_ref VARCHAR(120);
-  ALTER TABLE public.comanda_payment_entries
-    ADD COLUMN IF NOT EXISTS customer_name VARCHAR(200);
-  ALTER TABLE public.comanda_payment_entries
-    ADD COLUMN IF NOT EXISTS status_updated_at BIGINT;
-  ALTER TABLE public.comanda_payment_entries
-    ADD COLUMN IF NOT EXISTS status_updated_by VARCHAR(160);
-  ALTER TABLE public.comanda_payment_entries
-    ADD COLUMN IF NOT EXISTS status_reason TEXT;
-  ALTER TABLE public.comanda_payment_entries
-    ADD COLUMN IF NOT EXISTS updated_at BIGINT;
+  -- 1.3 Adiciona colunas de snapshot financeiro somente se ausentes (evita lock ACCESS EXCLUSIVE em reexecução)
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.comanda_payment_entries'::regclass AND attname = 'fee_percentage' AND attnum > 0 AND NOT attisdropped) THEN
+    ALTER TABLE public.comanda_payment_entries ADD COLUMN fee_percentage NUMERIC(5, 2) NOT NULL DEFAULT 0;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.comanda_payment_entries'::regclass AND attname = 'fee_amount' AND attnum > 0 AND NOT attisdropped) THEN
+    ALTER TABLE public.comanda_payment_entries ADD COLUMN fee_amount NUMERIC(12, 2) NOT NULL DEFAULT 0;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.comanda_payment_entries'::regclass AND attname = 'fee_amount_cents' AND attnum > 0 AND NOT attisdropped) THEN
+    ALTER TABLE public.comanda_payment_entries ADD COLUMN fee_amount_cents BIGINT NOT NULL DEFAULT 0;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.comanda_payment_entries'::regclass AND attname = 'net_amount' AND attnum > 0 AND NOT attisdropped) THEN
+    ALTER TABLE public.comanda_payment_entries ADD COLUMN net_amount NUMERIC(12, 2) NOT NULL DEFAULT 0;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.comanda_payment_entries'::regclass AND attname = 'net_amount_cents' AND attnum > 0 AND NOT attisdropped) THEN
+    ALTER TABLE public.comanda_payment_entries ADD COLUMN net_amount_cents BIGINT NOT NULL DEFAULT 0;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.comanda_payment_entries'::regclass AND attname = 'payment_status' AND attnum > 0 AND NOT attisdropped) THEN
+    ALTER TABLE public.comanda_payment_entries ADD COLUMN payment_status VARCHAR(24) NOT NULL DEFAULT 'confirmado';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.comanda_payment_entries'::regclass AND attname = 'transaction_ref' AND attnum > 0 AND NOT attisdropped) THEN
+    ALTER TABLE public.comanda_payment_entries ADD COLUMN transaction_ref VARCHAR(120);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.comanda_payment_entries'::regclass AND attname = 'customer_name' AND attnum > 0 AND NOT attisdropped) THEN
+    ALTER TABLE public.comanda_payment_entries ADD COLUMN customer_name VARCHAR(200);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.comanda_payment_entries'::regclass AND attname = 'status_updated_at' AND attnum > 0 AND NOT attisdropped) THEN
+    ALTER TABLE public.comanda_payment_entries ADD COLUMN status_updated_at BIGINT;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.comanda_payment_entries'::regclass AND attname = 'status_updated_by' AND attnum > 0 AND NOT attisdropped) THEN
+    ALTER TABLE public.comanda_payment_entries ADD COLUMN status_updated_by VARCHAR(160);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.comanda_payment_entries'::regclass AND attname = 'status_reason' AND attnum > 0 AND NOT attisdropped) THEN
+    ALTER TABLE public.comanda_payment_entries ADD COLUMN status_reason TEXT;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.comanda_payment_entries'::regclass AND attname = 'updated_at' AND attnum > 0 AND NOT attisdropped) THEN
+    ALTER TABLE public.comanda_payment_entries ADD COLUMN updated_at BIGINT;
+  END IF;
 
   -- Promove colunas de centavos `INTEGER` -> `BIGINT` somente se necessário (elimina teto R$ 21.474.836,47)
   IF EXISTS (
@@ -1269,6 +1289,81 @@ BEGIN
         'check(((created_at>0)and(updated_at>=created_at)))'
   THEN
     RAISE EXCEPTION 'Constraint divergente public.kiosk_payment_modality_rates.chk_kiosk_payment_rate_timestamps (contype=%, validated=%, def=%).', v_contype, v_convalidated, v_def;
+  END IF;
+END $$;
+
+-- 2.1 Privilégios mínimos idempotentes para `public.kiosk_payment_modality_rates`
+--     (O runtime `praiapay_app` executa SELECT, SELECT ... FOR UPDATE e INSERT ... ON CONFLICT DO UPDATE;
+--      não precisa de DELETE, TRUNCATE, REFERENCES ou TRIGGER. Zero privilégios para PUBLIC.)
+DO $$
+DECLARE
+  v_rates_oid OID := 'public.kiosk_payment_modality_rates'::regclass;
+  v_rates_owner_oid OID;
+  v_app_role_oid OID;
+  v_public_has_privs BOOLEAN := false;
+  v_app_privs_ok BOOLEAN := false;
+BEGIN
+  SELECT c.relowner
+    INTO v_rates_owner_oid
+  FROM pg_catalog.pg_class c
+  WHERE c.oid = v_rates_oid;
+
+  SELECT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_class c
+    CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) acl
+    WHERE c.oid = v_rates_oid
+      AND acl.grantee = 0
+  )
+    INTO v_public_has_privs;
+
+  IF v_public_has_privs THEN
+    REVOKE ALL ON TABLE public.kiosk_payment_modality_rates FROM PUBLIC;
+    SELECT EXISTS (
+      SELECT 1
+      FROM pg_catalog.pg_class c
+      CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) acl
+      WHERE c.oid = v_rates_oid
+        AND acl.grantee = 0
+    )
+      INTO v_public_has_privs;
+
+    IF v_public_has_privs THEN
+      RAISE EXCEPTION 'Falha na verificação final: PUBLIC ainda possui privilégios sobre public.kiosk_payment_modality_rates.';
+    END IF;
+  END IF;
+
+  SELECT oid
+    INTO v_app_role_oid
+  FROM pg_catalog.pg_roles
+  WHERE rolname = 'praiapay_app';
+
+  IF v_app_role_oid IS NOT NULL AND v_rates_owner_oid IS DISTINCT FROM v_app_role_oid THEN
+    v_app_privs_ok := (
+      pg_catalog.has_table_privilege('praiapay_app', v_rates_oid, 'SELECT')
+      AND pg_catalog.has_table_privilege('praiapay_app', v_rates_oid, 'INSERT')
+      AND pg_catalog.has_table_privilege('praiapay_app', v_rates_oid, 'UPDATE')
+      AND NOT pg_catalog.has_table_privilege('praiapay_app', v_rates_oid, 'DELETE')
+      AND NOT pg_catalog.has_table_privilege('praiapay_app', v_rates_oid, 'TRUNCATE')
+      AND NOT pg_catalog.has_table_privilege('praiapay_app', v_rates_oid, 'REFERENCES')
+      AND NOT pg_catalog.has_table_privilege('praiapay_app', v_rates_oid, 'TRIGGER')
+    );
+
+    IF NOT v_app_privs_ok THEN
+      REVOKE ALL ON TABLE public.kiosk_payment_modality_rates FROM praiapay_app;
+      GRANT SELECT, INSERT, UPDATE ON TABLE public.kiosk_payment_modality_rates TO praiapay_app;
+
+      IF NOT pg_catalog.has_table_privilege('praiapay_app', v_rates_oid, 'SELECT')
+         OR NOT pg_catalog.has_table_privilege('praiapay_app', v_rates_oid, 'INSERT')
+         OR NOT pg_catalog.has_table_privilege('praiapay_app', v_rates_oid, 'UPDATE')
+         OR pg_catalog.has_table_privilege('praiapay_app', v_rates_oid, 'DELETE')
+         OR pg_catalog.has_table_privilege('praiapay_app', v_rates_oid, 'TRUNCATE')
+         OR pg_catalog.has_table_privilege('praiapay_app', v_rates_oid, 'REFERENCES')
+         OR pg_catalog.has_table_privilege('praiapay_app', v_rates_oid, 'TRIGGER')
+      THEN
+        RAISE EXCEPTION 'Falha na verificação final de privilégios mínimos de praiapay_app sobre public.kiosk_payment_modality_rates (esperado SELECT, INSERT, UPDATE apenas).';
+      END IF;
+    END IF;
   END IF;
 END $$;
 

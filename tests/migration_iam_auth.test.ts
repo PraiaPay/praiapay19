@@ -624,24 +624,30 @@ async function runTests() {
     // Aplica migrações 001..018 como postgres
     await runPendingMigrations(pgHandle.pool, baseMigrationsDir);
 
-    // Cria roles simulando produção com PRIVILÉGIOS MÍNIMOS (SEM SUPERUSER, SEM CREATEROLE, SEM ownership de public):
-    // - praiapay_audit_owner pré-criada pelo DBA (`postgres`) com NOLOGIN e apenas USAGE em public
-    // - praiapay-migrator@...iam recebe ADMIN OPTION (INHERIT FALSE, SET FALSE), REFERENCES em kiosks/closed_comanda_receipts,
-    //   ownership apenas das tabelas que precisa alterar (`comanda_payment_entries` e `schema_migrations`),
-    //   e CREATE temporário com GRANT OPTION em public para a janela da migração.
+    // Topologia real de produção (PostgreSQL 18):
+    // - `public` pertence a `pg_database_owner` (não alteramos privilégios globais de PUBLIC).
+    // - `praiapay_app` é dona de `schema_migrations`, `comanda_payment_entries`, `kiosks`, `closed_comanda_receipts`
+    //   e atualmente possui CREATEROLE e CREATEDB.
+    // - `praiapay-migrator@...iam` NÃO possui SUPERUSER, CREATEROLE, CREATEDB nem CREATE permanente em `public`.
+    // - `praiapay_audit_owner` é pré-criada por `postgres` (NOLOGIN) e vinculada ao migrador apenas com
+    //   ADMIN OPTION, INHERIT FALSE, SET FALSE.
+    // - Janela temporária de migração:
+    //   1) `GRANT praiapay_app TO migrador WITH INHERIT TRUE, SET FALSE` (sem transferir ownership e sem SET ROLE)
+    //   2) `GRANT CREATE ON SCHEMA public TO migrador WITH GRANT OPTION`
     await pgHandle.pool.query(`
-      CREATE ROLE praiapay_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      CREATE ROLE praiapay_app LOGIN NOSUPERUSER CREATEDB CREATEROLE;
       CREATE ROLE praiapay_audit_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION;
       CREATE ROLE "${EXPECTED_PG_IAM_USER}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
-      REVOKE CREATE ON SCHEMA public FROM PUBLIC;
       GRANT USAGE ON SCHEMA public TO praiapay_audit_owner;
       GRANT USAGE ON SCHEMA public TO praiapay_app;
+      GRANT USAGE ON SCHEMA public TO "${EXPECTED_PG_IAM_USER}";
+      ALTER TABLE public.schema_migrations OWNER TO praiapay_app;
+      ALTER TABLE public.comanda_payment_entries OWNER TO praiapay_app;
+      ALTER TABLE public.kiosks OWNER TO praiapay_app;
+      ALTER TABLE public.closed_comanda_receipts OWNER TO praiapay_app;
       GRANT praiapay_audit_owner TO "${EXPECTED_PG_IAM_USER}" WITH ADMIN OPTION, INHERIT FALSE, SET FALSE;
-      GRANT USAGE, CREATE ON SCHEMA public TO "${EXPECTED_PG_IAM_USER}" WITH GRANT OPTION;
-      GRANT REFERENCES ON public.kiosks TO "${EXPECTED_PG_IAM_USER}";
-      GRANT REFERENCES ON public.closed_comanda_receipts TO "${EXPECTED_PG_IAM_USER}";
-      ALTER TABLE public.comanda_payment_entries OWNER TO "${EXPECTED_PG_IAM_USER}";
-      ALTER TABLE public.schema_migrations OWNER TO "${EXPECTED_PG_IAM_USER}";
+      GRANT praiapay_app TO "${EXPECTED_PG_IAM_USER}" WITH INHERIT TRUE, SET FALSE;
+      GRANT CREATE ON SCHEMA public TO "${EXPECTED_PG_IAM_USER}" WITH GRANT OPTION;
     `);
 
     const migration019Sql = fs.readFileSync(
@@ -668,8 +674,31 @@ async function runTests() {
       `Guarda 019 (PGlite): current_user/session_user = praiapay_app permanece bloqueado`
     );
 
-    // 5.2 Rollback seguro em falha: se CREATE em public for concedido por outra role (`postgres`) em vez do migrador,
-    //     a migração aborta explicitamente identificando o grantor e não deixa tabelas/função/registro parciais.
+    // 5.1b Migrador IAM NÃO pode executar SET ROLE praiapay_app e NÃO herda CREATEROLE/CREATEDB
+    await pgHandle.pool.query(`SET SESSION AUTHORIZATION "${EXPECTED_PG_IAM_USER}";`);
+    let setRoleAppBlocked = false;
+    let createRoleInheritedBlocked = false;
+    try {
+      try {
+        await pgHandle.pool.query(`SET ROLE praiapay_app;`);
+      } catch {
+        setRoleAppBlocked = true;
+      }
+      try {
+        await pgHandle.pool.query(`CREATE ROLE unauthorized_probe_role NOLOGIN;`);
+      } catch {
+        createRoleInheritedBlocked = true;
+      }
+    } finally {
+      await pgHandle.pool.query(`SET SESSION AUTHORIZATION postgres;`);
+    }
+    assert(
+      setRoleAppBlocked && createRoleInheritedBlocked,
+      'Isolamento PG18 (PGlite): migrador IAM com INHERIT TRUE, SET FALSE não assume praiapay_app nem herda CREATEROLE'
+    );
+
+    // 5.2 Rollback seguro em falha: se CREATE em public for concedido por outra role (pg_database_owner/postgres),
+    //     a migração aborta explicitamente identificando o grantor e não deixa objetos/registro/privilégios parciais.
     await pgHandle.pool.query(`GRANT CREATE ON SCHEMA public TO praiapay_audit_owner;`);
     await pgHandle.pool.query(`SET SESSION AUTHORIZATION "${EXPECTED_PG_IAM_USER}";`);
     let grantorRollbackErr = '';
@@ -708,25 +737,41 @@ async function runTests() {
     // DBA remove o CREATE direto antes da execução normal com privilégios mínimos
     await pgHandle.pool.query(`REVOKE CREATE ON SCHEMA public FROM praiapay_audit_owner;`);
 
-    // 5.3 Usuário IAM migrador exato (SEM SUPERUSER, SEM CREATEROLE, SEM ownership de public/kiosks/receipts) aplica 019
+    // 5.3 Usuário IAM migrador (SEM SUPERUSER/CREATEROLE/CREATEDB e SEM transferir ownership de tabelas existentes) aplica 019
     await pgHandle.pool.query(`SET SESSION AUTHORIZATION "${EXPECTED_PG_IAM_USER}";`);
     try {
       const iamRun = await runPendingMigrations(pgHandle.pool, mig019OnlyDir);
       assert(
         iamRun.applied.includes('019_financial_module_and_cash_modality'),
-        `Migração 019 (PGlite): usuário IAM "${EXPECTED_PG_IAM_USER}" sem CREATEROLE aplica 019 com sucesso`
+        `Migração 019 (PGlite): usuário IAM "${EXPECTED_PG_IAM_USER}" aplica 019 sem CREATEROLE e sem transferir ownership de tabelas legadas`
       );
     } finally {
       await pgHandle.pool.query(`SET SESSION AUTHORIZATION postgres;`);
     }
 
-    // 5.4 Verifica revogação total dos privilégios temporários e ZERO linhas residuais em pg_auth_members
+    // 5.4 Verifica ownership preservado, privilégios exatos de kiosk_payment_modality_rates e ZERO linhas residuais
     const ownerAndPrivsCheck = await pgHandle.pool.query(`
       SELECT
+        (SELECT r.rolname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+          WHERE c.oid = 'public.schema_migrations'::regclass) AS mig_tbl_owner,
+        (SELECT r.rolname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+          WHERE c.oid = 'public.comanda_payment_entries'::regclass) AS pay_tbl_owner,
         (SELECT r.rolname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
           WHERE c.oid = 'public.financial_rate_change_history'::regclass) AS hist_owner,
         (SELECT r.rolname FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace JOIN pg_catalog.pg_roles r ON r.oid = p.proowner
           WHERE n.nspname = 'public' AND p.proname = 'prevent_financial_rate_history_mutation') AS fn_owner,
+        (SELECT r.rolname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+          WHERE c.oid = 'public.kiosk_payment_modality_rates'::regclass) AS rates_owner,
+        EXISTS (
+          SELECT 1 FROM pg_catalog.pg_class c
+          CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) acl
+          WHERE c.oid = 'public.kiosk_payment_modality_rates'::regclass AND acl.grantee = 0
+        ) AS rates_public_privs,
+        has_table_privilege('praiapay_app', 'public.kiosk_payment_modality_rates', 'SELECT') AS app_rates_sel,
+        has_table_privilege('praiapay_app', 'public.kiosk_payment_modality_rates', 'INSERT') AS app_rates_ins,
+        has_table_privilege('praiapay_app', 'public.kiosk_payment_modality_rates', 'UPDATE') AS app_rates_upd,
+        has_table_privilege('praiapay_app', 'public.kiosk_payment_modality_rates', 'DELETE') AS app_rates_del,
+        has_table_privilege('praiapay_app', 'public.kiosk_payment_modality_rates', 'TRUNCATE') AS app_rates_trunc,
         has_schema_privilege('praiapay_audit_owner', 'public', 'CREATE') AS audit_create,
         has_schema_privilege('praiapay_audit_owner', 'public', 'USAGE') AS audit_usage,
         pg_has_role('${EXPECTED_PG_IAM_USER}', 'praiapay_audit_owner', 'USAGE') AS mig_inherit,
@@ -741,8 +786,22 @@ async function runTests() {
     `);
     const postRow = ownerAndPrivsCheck.rows[0];
     assert(
+      postRow.mig_tbl_owner === 'praiapay_app' && postRow.pay_tbl_owner === 'praiapay_app',
+      'Ownership Preservado (PGlite): schema_migrations e comanda_payment_entries continuam pertencendo a praiapay_app'
+    );
+    assert(
       postRow.hist_owner === 'praiapay_audit_owner' && postRow.fn_owner === 'praiapay_audit_owner',
       'Migração 019 (PGlite): tabela e função de auditoria pertencem a praiapay_audit_owner'
+    );
+    assert(
+      postRow.rates_owner === EXPECTED_PG_IAM_USER &&
+        postRow.rates_public_privs === false &&
+        postRow.app_rates_sel === true &&
+        postRow.app_rates_ins === true &&
+        postRow.app_rates_upd === true &&
+        postRow.app_rates_del === false &&
+        postRow.app_rates_trunc === false,
+      'Taxas (PGlite): kiosk_payment_modality_rates concede apenas SELECT/INSERT/UPDATE a praiapay_app e zero a PUBLIC'
     );
     assert(
       postRow.audit_create === false && postRow.audit_usage === true,
@@ -753,13 +812,62 @@ async function runTests() {
       'Privilégios Temporários (PGlite): migrador IAM volta a inherit=false/set=false com ZERO linhas residuais em pg_auth_members'
     );
 
-    // 5.5 Verifica imutabilidade real do histórico para praiapay_app (INSERT/SELECT ok; UPDATE/DELETE/TRUNCATE bloqueados)
+    // 5.5 Limpeza pós-migração executada pelo DBA: revoga CREATE e vínculo temporário em praiapay_app
+    await pgHandle.pool.query(`
+      REVOKE CREATE ON SCHEMA public FROM "${EXPECTED_PG_IAM_USER}";
+      REVOKE praiapay_app FROM "${EXPECTED_PG_IAM_USER}";
+    `);
+    const cleanupCheck = await pgHandle.pool.query(`
+      SELECT
+        has_schema_privilege('${EXPECTED_PG_IAM_USER}', 'public', 'CREATE') AS mig_create,
+        pg_has_role('${EXPECTED_PG_IAM_USER}', 'praiapay_app', 'MEMBER') AS mig_in_app
+    `);
+    assert(
+      cleanupCheck.rows[0].mig_create === false && cleanupCheck.rows[0].mig_in_app === false,
+      'Limpeza DBA (PGlite): migrador IAM fica sem CREATE em public e sem vínculo com praiapay_app após a janela'
+    );
+
+    // 5.6 Verifica runtime real de praiapay_app (com CREATEROLE+CREATEDB) em ambas as novas tabelas
     await pgHandle.pool.query(`
       INSERT INTO public.kiosks (id, code, name, beach, city, state, phone, region, total_umbrellas, manager_name, created_at, updated_at)
       VALUES ('k_iam_test', 'KIAM01', 'Quiosque IAM', 'Praia Teste', 'Rio', 'RJ', '21999990000', 'Sudeste', 10, 'Gestor', 1735000000000, 1735000000000);
     `);
     await pgHandle.pool.query(`SET SESSION AUTHORIZATION praiapay_app;`);
     try {
+      // Taxas: SELECT ... FOR UPDATE e INSERT ... ON CONFLICT DO UPDATE funcionam; DELETE/TRUNCATE são bloqueados
+      await pgHandle.pool.query(`
+        INSERT INTO public.kiosk_payment_modality_rates
+          (kiosk_id, modality, fee_percentage, updated_by_operator_id, updated_by_name, created_at, updated_at)
+        VALUES ('k_iam_test', 'credito', 2.50, 'op_1', 'Admin', 1735000000000, 1735000000000)
+        ON CONFLICT (kiosk_id, modality)
+        DO UPDATE SET fee_percentage = EXCLUDED.fee_percentage, updated_at = EXCLUDED.updated_at;
+      `);
+      const forUpdateRes = await pgHandle.pool.query(
+        `SELECT fee_percentage FROM public.kiosk_payment_modality_rates WHERE kiosk_id = 'k_iam_test' FOR UPDATE`
+      );
+      assert(
+        forUpdateRes.rows.length === 1 && Number(forUpdateRes.rows[0].fee_percentage) === 2.5,
+        'Runtime (PGlite): praiapay_app executa INSERT ON CONFLICT UPDATE e SELECT FOR UPDATE em kiosk_payment_modality_rates'
+      );
+
+      let ratesDelDenied = false;
+      try {
+        await pgHandle.pool.query(`DELETE FROM public.kiosk_payment_modality_rates WHERE kiosk_id = 'k_iam_test'`);
+      } catch {
+        ratesDelDenied = true;
+      }
+      let ratesTruncDenied = false;
+      try {
+        await pgHandle.pool.query(`TRUNCATE TABLE public.kiosk_payment_modality_rates`);
+      } catch {
+        ratesTruncDenied = true;
+      }
+      assert(
+        ratesDelDenied && ratesTruncDenied,
+        'Runtime (PGlite): praiapay_app bloqueado em DELETE e TRUNCATE de kiosk_payment_modality_rates'
+      );
+
+      // Histórico financeiro: INSERT/SELECT ok; UPDATE/DELETE/TRUNCATE e ALTER ROLE praiapay_audit_owner bloqueados
       await pgHandle.pool.query(`
         INSERT INTO public.financial_rate_change_history
           (id, kiosk_id, modality, previous_fee_percentage, new_fee_percentage, changed_by_operator_id, changed_by_name, created_at)
@@ -786,12 +894,19 @@ async function runTests() {
       } catch {
         truncDenied = true;
       }
+      let alterOwnerDenied = false;
+      try {
+        await pgHandle.pool.query(`ALTER ROLE praiapay_audit_owner LOGIN`);
+      } catch {
+        alterOwnerDenied = true;
+      }
       assert(updDenied && delDenied && truncDenied, 'Auditoria (PGlite): praiapay_app bloqueado em UPDATE, DELETE e TRUNCATE');
+      assert(alterOwnerDenied, 'Auditoria PG18 (PGlite): praiapay_app mesmo com CREATEROLE não consegue ALTER ROLE praiapay_audit_owner LOGIN');
     } finally {
       await pgHandle.pool.query(`SET SESSION AUTHORIZATION postgres;`);
     }
 
-    // 5.6 Mesmo postgres/DBA sem manutenção explícita é bloqueado pelo trigger
+    // 5.7 Mesmo postgres/DBA sem manutenção explícita é bloqueado pelo trigger
     let dbaDelBlocked = false;
     try {
       await pgHandle.pool.query(`DELETE FROM public.financial_rate_change_history WHERE id = 'hist_iam_1'`);
@@ -800,20 +915,54 @@ async function runTests() {
     }
     assert(dbaDelBlocked, 'Auditoria (PGlite): DELETE sem praiapay.allow_audit_maintenance=on é bloqueado mesmo para postgres');
 
-    // 5.7 Reexecução repetida após revogar CREATE e WITH GRANT OPTION de public do migrador IAM
-    await pgHandle.pool.query(`REVOKE CREATE ON SCHEMA public FROM "${EXPECTED_PG_IAM_USER}";`);
+    // 5.8 Reexecução repetida após limpeza (SEM CREATE em public e SEM vínculo em praiapay_app)
+    //     Concede apenas SELECT em schema_migrations (privilégio mínimo permanente para --status / no-op)
+    await pgHandle.pool.query(`GRANT SELECT ON public.schema_migrations TO "${EXPECTED_PG_IAM_USER}";`);
     await pgHandle.pool.query(`SET SESSION AUTHORIZATION "${EXPECTED_PG_IAM_USER}";`);
     try {
       const rerunNoCreate = await runPendingMigrations(pgHandle.pool, mig019OnlyDir);
       assert(
         rerunNoCreate.applied.length === 0 && rerunNoCreate.skipped.includes('019_financial_module_and_cash_modality'),
-        'Idempotência (PGlite): runPendingMigrations repetido passa SEM privilégio CREATE em public'
+        'Idempotência (PGlite): runPendingMigrations repetido passa SEM CREATE em public e SEM membership em praiapay_app'
       );
-      await pgHandle.pool.query(migration019Sql);
-      assert(true, 'Idempotência (PGlite): reexecução direta da 019 passa SEM privilégio CREATE em public e sem inconsistências');
     } finally {
       await pgHandle.pool.query(`SET SESSION AUTHORIZATION postgres;`);
     }
+
+    // Reexecução SQL direta (fora do migrador) executa backfill UPDATE em comanda_payment_entries;
+    // exige apenas membership temporária em praiapay_app (INHERIT TRUE, SET FALSE), ainda SEM CREATE em public.
+    await pgHandle.pool.query(`GRANT praiapay_app TO "${EXPECTED_PG_IAM_USER}" WITH INHERIT TRUE, SET FALSE;`);
+    await pgHandle.pool.query(`SET SESSION AUTHORIZATION "${EXPECTED_PG_IAM_USER}";`);
+    try {
+      await pgHandle.pool.query(migration019Sql);
+      assert(true, 'Idempotência (PGlite): reexecução SQL direta da 019 passa SEM CREATE em public e sem inconsistências');
+    } finally {
+      await pgHandle.pool.query(`SET SESSION AUTHORIZATION postgres;`);
+      await pgHandle.pool.query(`REVOKE praiapay_app FROM "${EXPECTED_PG_IAM_USER}";`);
+    }
+    const postRerunCheck = await pgHandle.pool.query(`
+      SELECT
+        pg_has_role('${EXPECTED_PG_IAM_USER}', 'praiapay_app', 'MEMBER') AS mig_in_app,
+        has_schema_privilege('${EXPECTED_PG_IAM_USER}', 'public', 'CREATE') AS mig_create,
+        pg_has_role('${EXPECTED_PG_IAM_USER}', 'praiapay_audit_owner', 'USAGE') AS mig_inherit,
+        pg_has_role('${EXPECTED_PG_IAM_USER}', 'praiapay_audit_owner', 'SET') AS mig_set,
+        (SELECT COUNT(*)::int FROM pg_catalog.pg_auth_members am
+          JOIN pg_catalog.pg_roles r ON r.oid = am.roleid
+          JOIN pg_catalog.pg_roles m ON m.oid = am.member
+          JOIN pg_catalog.pg_roles g ON g.oid = am.grantor
+          WHERE r.rolname = 'praiapay_audit_owner'
+            AND m.rolname = '${EXPECTED_PG_IAM_USER}'
+            AND g.rolname = '${EXPECTED_PG_IAM_USER}') AS residual_self_grants
+    `);
+    const pr = postRerunCheck.rows[0];
+    assert(
+      pr.mig_in_app === false &&
+        pr.mig_create === false &&
+        pr.mig_inherit === false &&
+        pr.mig_set === false &&
+        pr.residual_self_grants === 0,
+      'Idempotência (PGlite): zero privilégios temporários ou linhas residuais após reexecução'
+    );
   } finally {
     await pgHandle.cleanup();
     fs.rmSync(baseMigrationsDir, { recursive: true, force: true });

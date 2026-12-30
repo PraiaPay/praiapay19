@@ -1220,10 +1220,19 @@ async function runTests() {
       GRANT USAGE ON SCHEMA public TO mig_b;
     `);
     await pg9.pool.query('SET SESSION AUTHORIZATION mig_b');
+    // Estado 100% canônico: mig_b sem ADMIN OPTION e sem CREATE valida com sucesso (Opção A)
+    await pg9.pool.query(migration019Sql);
+
+    // Violação de privilégio: com DELETE indevido para praiapay_app, mig_b sem ADMIN OPTION DEVE falhar
+    await pg9.pool.query('SET SESSION AUTHORIZATION postgres');
+    await pg9.pool.query(`GRANT DELETE ON TABLE public.financial_rate_change_history TO praiapay_app`);
+    await pg9.pool.query('SET SESSION AUTHORIZATION mig_b');
     await assert.rejects(
       () => pg9.pool.query(migration019Sql),
       /não possui ADMIN OPTION sobre praiapay_audit_owner/i
     );
+    await pg9.pool.query('SET SESSION AUTHORIZATION postgres');
+    await pg9.pool.query(`REVOKE DELETE ON TABLE public.financial_rate_change_history FROM praiapay_app`);
 
     // Verifica que mig_b também falha com erro explícito se praiapay_audit_owner não tivesse USAGE e faltasse WITH GRANT OPTION
     await pg9.pool.query('SET SESSION AUTHORIZATION postgres');
@@ -1236,13 +1245,110 @@ async function runTests() {
     );
     await pg9.pool.query('SET SESSION AUTHORIZATION postgres');
     await pg9.pool.query(`GRANT USAGE ON SCHEMA public TO PUBLIC`);
-    console.log('  ✓ [29] 2ª execução não-superusuária sem WITH GRANT OPTION/CREATE, zero privilégios residuais, PUBLIC zerado e erro claro sem ADMIN OPTION/USAGE validados (PGlite)');
+    console.log('  ✓ [29] 2ª execução não-superusuária sem WITH GRANT OPTION/CREATE, zero privilégios residuais, PUBLIC zerado e fail-closed sem ADMIN OPTION/USAGE validados (PGlite)');
   } finally {
     await pg9.cleanup();
     fs.rmSync(subset018Dir, { recursive: true, force: true });
   }
 
-  console.log('\n🎉 TODOS OS 29 CENÁRIOS PASSARAM NO POSTGRESQL REAL (PGlite 18.6 WASM).');
+  // =========================================================================
+  // BLOCO 10: Opção A — Runbook DBA (pré-criação) + migrador sem CREATE/WITH GRANT OPTION/ADMIN OPTION
+  // =========================================================================
+  const subsetOptADir = fs.mkdtempSync(path.join(os.tmpdir(), 'praiapay-mig019-opta-'));
+  const pg10 = await createIsolatedTempPostgresPool();
+  try {
+    const migFiles = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql')).sort();
+    for (const f of migFiles) {
+      if (f !== '019_financial_module_and_cash_modality.sql') {
+        fs.copyFileSync(path.join(MIGRATIONS_DIR, f), path.join(subsetOptADir, f));
+      }
+    }
+    await runPendingMigrations(pg10.pool, subsetOptADir);
+
+    const runbookPrepareSql = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/db/runbooks/019_dba_prepare_cloudsql_pg18.sql'),
+      'utf-8'
+    );
+    const runbookCleanupSql = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/db/runbooks/019_dba_cleanup_cloudsql_pg18.sql'),
+      'utf-8'
+    );
+
+    const iamUser = 'praiapay-migrator@gen-lang-client-0181329874.iam';
+    await pg10.pool.query(`
+      CREATE ROLE praiapay_app LOGIN NOSUPERUSER CREATEDB CREATEROLE;
+      CREATE ROLE "${iamUser}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      GRANT USAGE ON SCHEMA public TO praiapay_app;
+      GRANT USAGE ON SCHEMA public TO "${iamUser}";
+      ALTER TABLE public.schema_migrations OWNER TO praiapay_app;
+      ALTER TABLE public.comanda_payment_entries OWNER TO praiapay_app;
+      ALTER TABLE public.kiosks OWNER TO praiapay_app;
+      ALTER TABLE public.closed_comanda_receipts OWNER TO praiapay_app;
+    `);
+
+    // [30] Pré-criação DBA + validação empírica de CREATE na 1ª execução (Seção 1.7) + sucesso sem WITH GRANT OPTION/ADMIN OPTION
+    await pg10.pool.query(runbookPrepareSql);
+    await pg10.pool.query(`REVOKE CREATE ON SCHEMA public FROM "${iamUser}"`);
+    await pg10.pool.query(`SET SESSION AUTHORIZATION "${iamUser}"`);
+    await assert.rejects(
+      () => pg10.pool.query(migration019Sql),
+      /permission denied for schema public/i
+    );
+    await pg10.pool.query('SET SESSION AUTHORIZATION postgres');
+    await pg10.pool.query(`GRANT CREATE ON SCHEMA public TO "${iamUser}"`);
+    await pg10.pool.query(`SET SESSION AUTHORIZATION "${iamUser}"`);
+    await pg10.pool.query(migration019Sql);
+    await pg10.pool.query('SET SESSION AUTHORIZATION postgres');
+    // Reexecução idempotente com ZERO CREATE
+    await pg10.pool.query(`REVOKE CREATE ON SCHEMA public FROM "${iamUser}"`);
+    await pg10.pool.query(`SET SESSION AUTHORIZATION "${iamUser}"`);
+    await pg10.pool.query(migration019Sql);
+    await pg10.pool.query('SET SESSION AUTHORIZATION postgres');
+    console.log('  ✓ [30] Opção A: 1ª execução exige apenas CREATE simples (índices Seção 1.7), sem WITH GRANT OPTION/ADMIN OPTION; 2ª execução passa com ZERO CREATE (PGlite)');
+
+    // [31] Fail-closed: trigger desabilitado OU CREATE direto em praiapay_audit_owner bloqueia migrador sem ADMIN OPTION
+    await pg10.pool.query(`ALTER TABLE public.financial_rate_change_history DISABLE TRIGGER trg_financial_rate_history_no_truncate`);
+    await pg10.pool.query(`SET SESSION AUTHORIZATION "${iamUser}"`);
+    await assert.rejects(
+      () => pg10.pool.query(migration019Sql),
+      /não possui ADMIN OPTION sobre praiapay_audit_owner/i
+    );
+    await pg10.pool.query('SET SESSION AUTHORIZATION postgres');
+    await pg10.pool.query(`ALTER TABLE public.financial_rate_change_history ENABLE TRIGGER trg_financial_rate_history_no_truncate`);
+
+    await pg10.pool.query(`GRANT CREATE ON SCHEMA public TO praiapay_audit_owner`);
+    await pg10.pool.query(`SET SESSION AUTHORIZATION "${iamUser}"`);
+    await assert.rejects(
+      () => pg10.pool.query(migration019Sql),
+      /não possui ADMIN OPTION sobre praiapay_audit_owner/i
+    );
+    await pg10.pool.query('SET SESSION AUTHORIZATION postgres');
+    await pg10.pool.query(`REVOKE CREATE ON SCHEMA public FROM praiapay_audit_owner`);
+    console.log('  ✓ [31] Opção A fail-closed: trigger desabilitado ou CREATE direto em praiapay_audit_owner bloqueia execução sem ADMIN OPTION (PGlite)');
+
+    // [32] Reexecução idempotente dos runbooks DBA + limpeza completa
+    await pg10.pool.query(runbookPrepareSql);
+    await pg10.pool.query(runbookCleanupSql);
+    const cleanRes = await pg10.pool.query(`
+      SELECT
+        has_schema_privilege('${iamUser}', 'public', 'CREATE') AS mig_create,
+        pg_has_role('${iamUser}', 'praiapay_app', 'MEMBER') AS mig_in_app,
+        pg_has_role('${iamUser}', 'praiapay_audit_owner', 'MEMBER') AS mig_in_audit,
+        has_schema_privilege('praiapay_audit_owner', 'public', 'CREATE') AS audit_create
+    `);
+    assert.deepEqual(cleanRes.rows[0], {
+      mig_create: false,
+      mig_in_app: false,
+      mig_in_audit: false,
+      audit_create: false,
+    });
+    console.log('  ✓ [32] Opção A: runbooks DBA são idempotentes e deixam zero privilégios residuais (PGlite)');
+  } finally {
+    await pg10.cleanup();
+    fs.rmSync(subsetOptADir, { recursive: true, force: true });
+  }
+
+  console.log('\n🎉 TODOS OS 32 CENÁRIOS PASSARAM NO POSTGRESQL REAL (PGlite 18.6 WASM).');
   console.log('⚠  ATENÇÃO: Estes testes foram executados em PGlite 18.6, NÃO em Cloud SQL/PostgreSQL gerenciado.');
   console.log('⚠  Antes de aprovar em produção, valide no Cloud SQL (mesma versão principal) e avalie remover CREATEROLE/CREATEDB de praiapay_app.');
 }

@@ -27,26 +27,38 @@
 --   * Se o job usar `DATABASE_URL`, `INSTANCE_CONNECTION_NAME` + `DB_USER` ou
 --     `DB_HOST` + `DB_USER`, o CLI usa `credentialScope = 'standard'`; se essa
 --     credencial for `praiapay_app`, a migração 019 será corretamente bloqueada.
--- - Estratégia recomendada de privilégios mínimos (operação separada autorizada):
---   * Manter o runtime HTTP exclusivamente com `praiapay_app` (menor privilégio) e
---     manter `praiapay_app` como proprietária de `public.schema_migrations` e
---     `public.comanda_payment_entries` (sem transferência de ownership).
---   * Pré-criar `praiapay_audit_owner` como DBA (`postgres`/`cloudsqlsuperuser`),
---     conceder `USAGE` em `public` diretamente a ela e conceder apenas
---     `ADMIN OPTION` (com `INHERIT FALSE, SET FALSE`) ao migrador IAM
---     `praiapay-migrator@gen-lang-client-0181329874.iam` — assim o migrador NÃO
---     precisa de `SUPERUSER` nem de `CREATEROLE`/`CREATEDB`.
---   * Durante a janela da migração (e revogar imediatamente após):
---     - `GRANT praiapay_app TO "<migrador>" WITH INHERIT TRUE, SET FALSE;`
---       (permite alterar `comanda_payment_entries` e ler/gravar `schema_migrations`
---        mantendo `current_user`/`session_user` = migrador e sem herdar
---        `CREATEROLE`/`CREATEDB`, que não são herdáveis no PostgreSQL).
---     - `GRANT CREATE ON SCHEMA public TO "<migrador>" WITH GRANT OPTION;`
---       (sem alterar privilégios globais de `PUBLIC` ou de outras roles).
---   * Pré-requisito separado recomendado para `praiapay_app` (NÃO executado aqui):
+-- - Estratégia recomendada para Cloud SQL PostgreSQL 18 (Opção A — sem `CREATE WITH GRANT OPTION`):
+--   * ETAPA 1 (Preparação DBA como `postgres`/`cloudsqlsuperuser`, runbook separado:
+--     `src/db/runbooks/019_dba_prepare_cloudsql_pg18.sql`):
+--     - Cria `praiapay_audit_owner` (`NOLOGIN`) com `USAGE` em `public` (sem `CREATE` após COMMIT).
+--     - Pré-cria `public.financial_rate_change_history` (com índice, PK, FK RESTRICT e CHECKs),
+--       `public.prevent_financial_rate_history_mutation()` (corpo canônico) e os 2 triggers,
+--       já pertencentes a `praiapay_audit_owner`, com `REVOKE ALL FROM PUBLIC`, `SELECT, INSERT`
+--       para `praiapay_app` e `REVOKE EXECUTE` na função (tudo dentro de uma única transação).
+--     - Pré-cria `public.kiosk_payment_modality_rates` (com `REVOKE ALL FROM PUBLIC` e
+--       `SELECT, INSERT, UPDATE` para `praiapay_app`).
+--     - Concede temporariamente ao migrador IAM APENAS:
+--         GRANT praiapay_app TO "<migrador>" WITH INHERIT TRUE, SET FALSE;
+--         GRANT CREATE ON SCHEMA public TO "<migrador>";  -- SEM WITH GRANT OPTION
+--       (O `CREATE` simples é estritamente exigido na 1ª execução pelo PostgreSQL 18
+--        para os 3 índices da Seção 1.7 em `comanda_payment_entries`, cuja coluna
+--        `payment_status` é criada nesta migration. ZERO `CREATE WITH GRANT OPTION`,
+--        ZERO `CREATEROLE`/`CREATEDB`/`SUPERUSER`, ZERO `ADMIN OPTION` necessário
+--        quando os objetos de auditoria já estão canônicos, e SEM transferir ownership
+--        de `schema_migrations` ou `comanda_payment_entries`. Em reexecuções
+--        idempotentes após a 1ª aplicação, ZERO `CREATE` é necessário.)
+--   * ETAPA 2 (Migration 019 via CLI IAM `praiapay-migrator@gen-lang-client-0181329874.iam`):
+--     - Valida integralmente todas as colunas, PKs, FKs, CHECKs, índices, corpo da função,
+--       triggers, ownership e ACLs (rejeitando com rollback qualquer divergência).
+--     - Aplica alterações e backfill em `public.comanda_payment_entries` via `INHERIT` temporário.
+--     - Mantém compatibilidade total com execução em 1 etapa quando o migrador possui
+--       `CREATE WITH GRANT OPTION` / `SUPERUSER` (ambientes locais ou homologação).
+--   * ETAPA 3 (Limpeza DBA pós-migration, runbook separado:
+--     `src/db/runbooks/019_dba_cleanup_cloudsql_pg18.sql`):
+--     - Revoga a membership temporária em `praiapay_app` (e `CREATE` se tiver sido concedido).
+--   * Recomendação separada para `praiapay_app` (NÃO executado por esta migration):
 --       ALTER ROLE praiapay_app NOCREATEROLE NOCREATEDB;
---     (Obrigatório em PostgreSQL <= 15, onde `CREATEROLE` permite alterar
---      `praiapay_audit_owner`; recomendado em PostgreSQL >= 16 como defesa em profundidade.)
+--     (Obrigatório em PostgreSQL <= 15; defesa em profundidade recomendada em PostgreSQL >= 16.)
 --
 -- GARANTIAS DE SEGURANÇA, INTEGRIDADE E IDEMPOTÊNCIA ESTRUTURAL:
 -- 1. Todos os objetos são explicitamente qualificados no schema `public`.
@@ -1788,6 +1800,10 @@ DECLARE
   v_migrator_oid OID;
   v_public_has_public_privs BOOLEAN := false;
   v_fn_matches BOOLEAN := false;
+  v_trg_imm_ok BOOLEAN := false;
+  v_trg_trunc_ok BOOLEAN := false;
+  v_app_audit_privs_ok BOOLEAN := true;
+  v_audit_already_hardened BOOLEAN := false;
   v_fn_body TEXT := $body$
 DECLARE
   v_allow_maintenance TEXT;
@@ -1960,7 +1976,113 @@ BEGIN
     AND p.proname = 'prevent_financial_rate_history_mutation'
     AND p.pronargs = 0;
 
-  IF NOT v_is_super THEN
+  -- Verifica antecipadamente via pg_catalog se os objetos de auditoria JÁ foram pré-criados
+  -- e endurecidos pelo DBA (Opção A). Quando 100% canônicos, dispensa ADMIN OPTION,
+  -- INHERIT/SET temporários, CREATE e WITH GRANT OPTION no migrador IAM.
+  IF v_func_oid IS NOT NULL
+     AND v_table_owner_oid = v_audit_role_oid
+     AND v_func_owner_oid = v_audit_role_oid
+  THEN
+    SELECT p.oid, p.proowner, p.prorettype, p.proretset, p.pronargs, p.provolatile,
+           l.lanname, p.prosecdef, p.proconfig, p.prosrc
+      INTO v_func_meta
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+    WHERE p.oid = v_func_oid;
+
+    v_fn_matches := (
+      v_func_meta.prorettype = 'trigger'::regtype
+      AND NOT v_func_meta.proretset
+      AND v_func_meta.pronargs = 0
+      AND v_func_meta.lanname = 'plpgsql'
+      AND NOT v_func_meta.prosecdef
+      AND v_func_meta.provolatile = 'v'
+      AND COALESCE(v_func_meta.proconfig, ARRAY[]::TEXT[]) @> ARRAY['search_path=pg_catalog, public']
+      AND regexp_replace(v_func_meta.prosrc, '\s+', '', 'g') = regexp_replace(v_fn_body, '\s+', '', 'g')
+    );
+
+    SELECT EXISTS (
+      SELECT 1
+      FROM pg_catalog.pg_trigger t
+      WHERE t.tgname = 'trg_financial_rate_history_immutable'
+        AND t.tgrelid = 'public.financial_rate_change_history'::regclass
+        AND NOT t.tgisinternal
+        AND t.tgtype = 27
+        AND t.tgenabled = 'O'
+        AND t.tgfoid = v_func_oid
+        AND t.tgqual IS NULL
+        AND t.tgnargs = 0
+        AND NOT t.tgdeferrable
+        AND NOT t.tginitdeferred
+        AND t.tgconstraint = 0
+    ) INTO v_trg_imm_ok;
+
+    SELECT EXISTS (
+      SELECT 1
+      FROM pg_catalog.pg_trigger t
+      WHERE t.tgname = 'trg_financial_rate_history_no_truncate'
+        AND t.tgrelid = 'public.financial_rate_change_history'::regclass
+        AND NOT t.tgisinternal
+        AND t.tgtype = 34
+        AND t.tgenabled = 'O'
+        AND t.tgfoid = v_func_oid
+        AND t.tgqual IS NULL
+        AND t.tgnargs = 0
+        AND NOT t.tgdeferrable
+        AND NOT t.tginitdeferred
+        AND t.tgconstraint = 0
+    ) INTO v_trg_trunc_ok;
+
+    SELECT EXISTS (
+      SELECT 1
+      FROM pg_catalog.pg_class c
+      CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) acl
+      WHERE c.oid = 'public.financial_rate_change_history'::regclass
+        AND acl.grantee = 0
+    ) OR EXISTS (
+      SELECT 1
+      FROM pg_catalog.pg_proc p
+      CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) acl
+      WHERE p.oid = v_func_oid
+        AND acl.grantee = 0
+    ) INTO v_public_has_public_privs;
+
+    IF v_app_role_oid IS NOT NULL THEN
+      v_app_audit_privs_ok := (
+        pg_catalog.has_table_privilege('praiapay_app', 'public.financial_rate_change_history', 'SELECT')
+        AND pg_catalog.has_table_privilege('praiapay_app', 'public.financial_rate_change_history', 'INSERT')
+        AND NOT pg_catalog.has_table_privilege('praiapay_app', 'public.financial_rate_change_history', 'UPDATE')
+        AND NOT pg_catalog.has_table_privilege('praiapay_app', 'public.financial_rate_change_history', 'DELETE')
+        AND NOT pg_catalog.has_table_privilege('praiapay_app', 'public.financial_rate_change_history', 'TRUNCATE')
+        AND NOT pg_catalog.has_table_privilege('praiapay_app', 'public.financial_rate_change_history', 'REFERENCES')
+        AND NOT pg_catalog.has_table_privilege('praiapay_app', 'public.financial_rate_change_history', 'TRIGGER')
+        AND NOT pg_catalog.has_function_privilege('praiapay_app', v_func_oid, 'EXECUTE')
+      );
+    ELSE
+      v_app_audit_privs_ok := true;
+    END IF;
+
+    SELECT EXISTS (
+      SELECT 1
+      FROM pg_catalog.pg_namespace n
+      CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) acl
+      WHERE n.nspname = 'public'
+        AND acl.grantee = v_audit_role_oid
+        AND acl.privilege_type = 'CREATE'
+    ) INTO v_has_direct_create;
+
+    v_audit_already_hardened := (
+      v_fn_matches
+      AND v_trg_imm_ok
+      AND v_trg_trunc_ok
+      AND NOT v_public_has_public_privs
+      AND v_app_audit_privs_ok
+      AND NOT v_has_direct_create
+      AND pg_catalog.has_schema_privilege('praiapay_audit_owner', 'public', 'USAGE')
+    );
+  END IF;
+
+  IF NOT v_audit_already_hardened AND NOT v_is_super THEN
     v_had_set_priv := pg_catalog.pg_has_role(current_user, 'praiapay_audit_owner', 'SET');
     v_had_inherit_priv := pg_catalog.pg_has_role(current_user, 'praiapay_audit_owner', 'USAGE');
 
@@ -2018,6 +2140,7 @@ BEGIN
     END IF;
   END IF;
 
+  IF NOT v_audit_already_hardened THEN
   BEGIN
     -- Se a função já existe, verifica primeiro se já corresponde integralmente à definição canônica.
     -- Isso evita exigir privilégio CREATE em `public` (exigido pelo PostgreSQL mesmo em CREATE OR REPLACE)
@@ -2209,7 +2332,7 @@ BEGIN
         -- O PostgreSQL apenas emite WARNING quando o migrador não possui ownership nem WITH GRANT OPTION em `public`
         IF NOT pg_catalog.has_schema_privilege('praiapay_audit_owner', 'public', 'CREATE') THEN
           RAISE EXCEPTION
-            'Não foi possível conceder CREATE temporário no schema public para praiapay_audit_owner. O migrador (%) precisa ser owner de public, possuir WITH GRANT OPTION em CREATE ON SCHEMA public, ou ser SUPERUSER.',
+            'Não foi possível conceder CREATE temporário no schema public para praiapay_audit_owner. O migrador (%) precisa ser owner de public, possuir WITH GRANT OPTION em CREATE ON SCHEMA public, ser SUPERUSER, ou os objetos de auditoria devem ser pré-criados pelo DBA (Opção A: src/db/runbooks/019_dba_prepare_cloudsql_pg18.sql).',
             current_user;
         END IF;
       END IF;
@@ -2353,6 +2476,7 @@ BEGIN
       END IF;
       RAISE;
   END;
+  END IF;
 
   -- Verifica explicitamente que USAGE permanece ativo (sem CREATE direto)
   IF NOT pg_catalog.has_schema_privilege('praiapay_audit_owner', 'public', 'USAGE') THEN

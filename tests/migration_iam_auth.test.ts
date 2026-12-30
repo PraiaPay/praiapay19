@@ -969,6 +969,238 @@ async function runTests() {
     fs.rmSync(mig019OnlyDir, { recursive: true, force: true });
   }
 
+  console.log('\n--- Bloco 6: Opção A Cloud SQL PG 18 (Runbooks DBA + Migrador ZERO CREATE/WITH GRANT OPTION/ADMIN OPTION) ---');
+
+  const optABaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'praiapay-opta-base-'));
+  const optA019Dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praiapay-opta-019-'));
+  const optAPg = await createIsolatedTempPostgresPool();
+  try {
+    const allSqlFiles = fs
+      .readdirSync(MIGRATIONS_DIR)
+      .filter((f) => f.endsWith('.sql'))
+      .sort();
+    for (const f of allSqlFiles) {
+      if (f === '019_financial_module_and_cash_modality.sql') {
+        fs.copyFileSync(path.join(MIGRATIONS_DIR, f), path.join(optA019Dir, f));
+      } else {
+        fs.copyFileSync(path.join(MIGRATIONS_DIR, f), path.join(optABaseDir, f));
+      }
+    }
+
+    await runPendingMigrations(optAPg.pool, optABaseDir);
+
+    const runbookPrepareSql = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/db/runbooks/019_dba_prepare_cloudsql_pg18.sql'),
+      'utf-8'
+    );
+    const runbookCleanupSql = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/db/runbooks/019_dba_cleanup_cloudsql_pg18.sql'),
+      'utf-8'
+    );
+    const migration019Sql = fs.readFileSync(
+      path.join(MIGRATIONS_DIR, '019_financial_module_and_cash_modality.sql'),
+      'utf-8'
+    );
+
+    // Simula exatamente o Cloud SQL PostgreSQL 18 confirmado:
+    // - `cs_postgres` NÃO é SUPERUSER, possui CREATEROLE e é membro de `pg_database_owner` (via ownership do banco).
+    // - `praiapay_app` possui CREATEROLE + CREATEDB e é dona de schema_migrations, comanda_payment_entries, kiosks, closed_comanda_receipts.
+    // - `praiapay-migrator@...iam` não tem SUPERUSER, CREATEROLE, CREATEDB, CREATE, WITH GRANT OPTION nem ADMIN OPTION.
+    const currentDbRes = await optAPg.pool.query('SELECT current_database() AS db');
+    const currentDbName = String(currentDbRes.rows[0].db);
+    await optAPg.pool.query(`
+      CREATE ROLE cloudsqlsuperuser NOLOGIN NOSUPERUSER CREATEDB CREATEROLE;
+      CREATE ROLE cs_postgres LOGIN NOSUPERUSER CREATEDB CREATEROLE IN ROLE cloudsqlsuperuser;
+      CREATE ROLE praiapay_app LOGIN NOSUPERUSER CREATEDB CREATEROLE;
+      CREATE ROLE "${EXPECTED_PG_IAM_USER}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+      GRANT USAGE ON SCHEMA public TO praiapay_app;
+      GRANT USAGE ON SCHEMA public TO "${EXPECTED_PG_IAM_USER}";
+      GRANT CREATE ON SCHEMA public TO cloudsqlsuperuser;
+      ALTER DATABASE "${currentDbName}" OWNER TO cloudsqlsuperuser;
+      ALTER TABLE public.schema_migrations OWNER TO praiapay_app;
+      ALTER TABLE public.comanda_payment_entries OWNER TO praiapay_app;
+      ALTER TABLE public.kiosks OWNER TO praiapay_app;
+      ALTER TABLE public.closed_comanda_receipts OWNER TO praiapay_app;
+      GRANT praiapay_app TO cs_postgres WITH ADMIN OPTION, INHERIT FALSE, SET FALSE;
+      GRANT REFERENCES ON public.kiosks TO cs_postgres;
+      GRANT REFERENCES ON public.closed_comanda_receipts TO cs_postgres;
+    `);
+
+    // 6.1 Etapa 1 — Executa o runbook REAL de preparação DBA como `cs_postgres` (não-SUPERUSER)
+    await optAPg.pool.query(`SET SESSION AUTHORIZATION cs_postgres;`);
+    try {
+      await optAPg.pool.query(runbookPrepareSql);
+    } finally {
+      await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
+    }
+
+    const afterPrepRes = await optAPg.pool.query(`
+      SELECT
+        pg_has_role('cs_postgres', 'pg_database_owner', 'MEMBER') AS cs_is_db_owner,
+        has_schema_privilege('${EXPECTED_PG_IAM_USER}', 'public', 'CREATE') AS mig_create,
+        COALESCE((
+          SELECT bool_or(acl.is_grantable)
+          FROM pg_catalog.pg_namespace n
+          CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) acl
+          JOIN pg_catalog.pg_roles r ON r.oid = acl.grantee
+          WHERE n.nspname = 'public'
+            AND r.rolname = '${EXPECTED_PG_IAM_USER}'
+            AND acl.privilege_type = 'CREATE'
+        ), false) AS mig_create_grantable,
+        pg_has_role('${EXPECTED_PG_IAM_USER}', 'praiapay_audit_owner', 'MEMBER') AS mig_in_audit,
+        pg_has_role('${EXPECTED_PG_IAM_USER}', 'praiapay_app', 'USAGE') AS mig_inh_app,
+        pg_has_role('${EXPECTED_PG_IAM_USER}', 'praiapay_app', 'SET') AS mig_set_app,
+        has_schema_privilege('praiapay_audit_owner', 'public', 'CREATE') AS audit_create,
+        has_schema_privilege('praiapay_audit_owner', 'public', 'USAGE') AS audit_usage,
+        pg_has_role('cs_postgres', 'praiapay_audit_owner', 'USAGE') AS cs_inh_audit,
+        pg_has_role('cs_postgres', 'praiapay_audit_owner', 'SET') AS cs_set_audit,
+        (SELECT COUNT(*)::int FROM pg_catalog.pg_auth_members am
+          JOIN pg_catalog.pg_roles r ON r.oid = am.roleid
+          JOIN pg_catalog.pg_roles m ON m.oid = am.member
+          JOIN pg_catalog.pg_roles g ON g.oid = am.grantor
+          WHERE r.rolname = 'praiapay_audit_owner'
+            AND m.rolname = 'cs_postgres'
+            AND g.rolname = 'cs_postgres') AS cs_residual_self_grants
+    `);
+    const ap = afterPrepRes.rows[0];
+    assert(
+      ap.cs_is_db_owner === true &&
+        ap.mig_create === true &&
+        ap.mig_create_grantable === false &&
+        ap.mig_in_audit === false &&
+        ap.mig_inh_app === true &&
+        ap.mig_set_app === false &&
+        ap.audit_create === false &&
+        ap.audit_usage === true &&
+        ap.cs_inh_audit === false &&
+        ap.cs_set_audit === false &&
+        ap.cs_residual_self_grants === 0,
+      'Opção A Etapa 1 (PGlite): runbook DBA não-SUPERUSER concede apenas CREATE simples (SEM WITH GRANT OPTION), sem ADMIN OPTION e zero resíduos'
+    );
+
+    // 6.2 Etapa 2 — Executa migration 019 como migrador IAM (CREATE simples temporário, ZERO WITH GRANT OPTION, ZERO ADMIN OPTION)
+    await optAPg.pool.query(`SET SESSION AUTHORIZATION "${EXPECTED_PG_IAM_USER}";`);
+    try {
+      const optARun = await runPendingMigrations(optAPg.pool, optA019Dir);
+      assert(
+        optARun.applied.includes('019_financial_module_and_cash_modality'),
+        'Opção A Etapa 2 (PGlite): migrador IAM aplica 019 com CREATE simples temporário, SEM WITH GRANT OPTION e SEM ADMIN OPTION'
+      );
+    } finally {
+      await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
+    }
+
+    // 6.3 Etapa 3 — Executa o runbook REAL de limpeza DBA como `cs_postgres`
+    await optAPg.pool.query(`SET SESSION AUTHORIZATION cs_postgres;`);
+    try {
+      await optAPg.pool.query(runbookCleanupSql);
+    } finally {
+      await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
+    }
+
+    const afterCleanupRes = await optAPg.pool.query(`
+      SELECT
+        (SELECT r.rolname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+          WHERE c.oid = 'public.schema_migrations'::regclass) AS mig_tbl_owner,
+        (SELECT r.rolname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+          WHERE c.oid = 'public.comanda_payment_entries'::regclass) AS pay_tbl_owner,
+        (SELECT r.rolname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+          WHERE c.oid = 'public.financial_rate_change_history'::regclass) AS hist_owner,
+        has_schema_privilege('${EXPECTED_PG_IAM_USER}', 'public', 'CREATE') AS mig_create,
+        pg_has_role('${EXPECTED_PG_IAM_USER}', 'praiapay_app', 'MEMBER') AS mig_in_app,
+        pg_has_role('${EXPECTED_PG_IAM_USER}', 'praiapay_audit_owner', 'MEMBER') AS mig_in_audit,
+        has_schema_privilege('praiapay_audit_owner', 'public', 'CREATE') AS audit_create,
+        has_table_privilege('praiapay_app', 'public.kiosk_payment_modality_rates', 'SELECT') AS app_rates_sel,
+        has_table_privilege('praiapay_app', 'public.kiosk_payment_modality_rates', 'INSERT') AS app_rates_ins,
+        has_table_privilege('praiapay_app', 'public.kiosk_payment_modality_rates', 'UPDATE') AS app_rates_upd,
+        has_table_privilege('praiapay_app', 'public.kiosk_payment_modality_rates', 'DELETE') AS app_rates_del,
+        has_table_privilege('praiapay_app', 'public.financial_rate_change_history', 'SELECT') AS app_hist_sel,
+        has_table_privilege('praiapay_app', 'public.financial_rate_change_history', 'INSERT') AS app_hist_ins,
+        has_table_privilege('praiapay_app', 'public.financial_rate_change_history', 'UPDATE') AS app_hist_upd,
+        has_table_privilege('praiapay_app', 'public.financial_rate_change_history', 'DELETE') AS app_hist_del,
+        has_table_privilege('praiapay_app', 'public.financial_rate_change_history', 'TRUNCATE') AS app_hist_trunc
+    `);
+    const ac = afterCleanupRes.rows[0];
+    assert(
+      ac.mig_tbl_owner === 'praiapay_app' &&
+        ac.pay_tbl_owner === 'praiapay_app' &&
+        ac.hist_owner === 'praiapay_audit_owner' &&
+        ac.mig_create === false &&
+        ac.mig_in_app === false &&
+        ac.mig_in_audit === false &&
+        ac.audit_create === false &&
+        ac.app_rates_sel === true &&
+        ac.app_rates_ins === true &&
+        ac.app_rates_upd === true &&
+        ac.app_rates_del === false &&
+        ac.app_hist_sel === true &&
+        ac.app_hist_ins === true &&
+        ac.app_hist_upd === false &&
+        ac.app_hist_del === false &&
+        ac.app_hist_trunc === false,
+      'Opção A Etapa 3 (PGlite): limpeza DBA deixa ownership preservado, ACLs mínimas e zero privilégios temporários'
+    );
+
+    // 6.4 Fail-closed: se houver violação de privilégio em auditoria, migrador sem ADMIN OPTION bloqueia e faz rollback
+    await optAPg.pool.query(`GRANT UPDATE ON TABLE public.financial_rate_change_history TO praiapay_app;`);
+    await optAPg.pool.query(`GRANT praiapay_app TO "${EXPECTED_PG_IAM_USER}" WITH INHERIT TRUE, SET FALSE;`);
+    let tamperedBlocked = false;
+    await optAPg.pool.query(`SET SESSION AUTHORIZATION "${EXPECTED_PG_IAM_USER}";`);
+    try {
+      await optAPg.pool.query(migration019Sql);
+    } catch (err: any) {
+      tamperedBlocked = /não possui ADMIN OPTION sobre praiapay_audit_owner/i.test(String(err?.message || err));
+    } finally {
+      await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
+      await optAPg.pool.query(`REVOKE praiapay_app FROM "${EXPECTED_PG_IAM_USER}";`);
+      await optAPg.pool.query(`REVOKE UPDATE ON TABLE public.financial_rate_change_history FROM praiapay_app;`);
+    }
+    assert(
+      tamperedBlocked,
+      'Opção A Fail-Closed (PGlite): migrador sem ADMIN OPTION rejeita estado de auditoria adulterado (UPDATE concedido a praiapay_app)'
+    );
+
+    // 6.5 Idempotência: reexecução direta da 019 com ZERO CREATE e runPendingMigrations após limpeza
+    await optAPg.pool.query(`GRANT praiapay_app TO "${EXPECTED_PG_IAM_USER}" WITH INHERIT TRUE, SET FALSE;`);
+    await optAPg.pool.query(`SET SESSION AUTHORIZATION "${EXPECTED_PG_IAM_USER}";`);
+    try {
+      await optAPg.pool.query(migration019Sql);
+      assert(
+        true,
+        'Opção A Idempotência (PGlite): 2ª execução direta da 019 passa com ZERO CREATE, ZERO WITH GRANT OPTION e ZERO ADMIN OPTION'
+      );
+    } finally {
+      await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
+      await optAPg.pool.query(`REVOKE praiapay_app FROM "${EXPECTED_PG_IAM_USER}";`);
+    }
+
+    await optAPg.pool.query(`GRANT SELECT ON public.schema_migrations TO "${EXPECTED_PG_IAM_USER}";`);
+    await optAPg.pool.query(`SET SESSION AUTHORIZATION "${EXPECTED_PG_IAM_USER}";`);
+    try {
+      const optARerun = await runPendingMigrations(optAPg.pool, optA019Dir);
+      assert(
+        optARerun.applied.length === 0 && optARerun.skipped.includes('019_financial_module_and_cash_modality'),
+        'Opção A Idempotência (PGlite): runPendingMigrations repetido passa sem CREATE, sem praiapay_app e sem ADMIN OPTION (apenas SELECT em schema_migrations)'
+      );
+    } finally {
+      await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
+    }
+
+    // 6.6 Idempotência do runbook DBA: reexecutar como cs_postgres não gera erro nem resíduos
+    await optAPg.pool.query(`SET SESSION AUTHORIZATION cs_postgres;`);
+    try {
+      await optAPg.pool.query(runbookPrepareSql);
+      await optAPg.pool.query(runbookCleanupSql);
+    } finally {
+      await optAPg.pool.query(`SET SESSION AUTHORIZATION postgres;`);
+    }
+    assert(true, 'Opção A Idempotência (PGlite): runbooks DBA de preparação e limpeza são idempotentes');
+  } finally {
+    await optAPg.cleanup();
+    fs.rmSync(optABaseDir, { recursive: true, force: true });
+    fs.rmSync(optA019Dir, { recursive: true, force: true });
+  }
+
   console.log(`\n🎉 TODOS OS ${passed} TESTES DE AUTENTICAÇÃO IAM PASSARAM COM SUCESSO!`);
 }
 

@@ -51,6 +51,13 @@ function assert(condition: boolean, testName: string) {
   console.log(`✅ SUCESSO: ${testName}`);
 }
 
+function pickDifferentFourDigitPin(actualPin?: string | null, preferred = '0000'): string {
+  const actual = String(actualPin ?? '').trim();
+  if (preferred !== actual) return preferred;
+  const fallbackCandidates = ['0000', '9999', '1111', '2222'];
+  return fallbackCandidates.find((candidate) => candidate !== actual) || '3333';
+}
+
 async function runAllTests() {
   console.log('========================================================');
   console.log('INICIANDO EXECUÇÃO DA SUÍTE DE TESTES AUTOMATIZADOS');
@@ -1415,13 +1422,16 @@ async function runAllTests() {
   assert(threwOnAttendantDeliver, 'Backend Ops: Atendente bloqueado de entregar');
 
   // Tentativa de confirmação pelo cliente com PIN errado
+  const clientPin = opsOrderResult1.order.deliveryPin;
+  assert(!!clientPin, 'Backend Ops: PIN gerado no pedido');
+  const wrongClientPin = pickDifferentFourDigitPin(clientPin, '0000');
   let threwOnWrongPin = false;
   try {
     await opsStorage1.confirmOrderReceipt({
       kioskId: kioskCopacabana.id,
       orderId: opsOrderResult1.order.id,
       umbrellaNumber: opsOrderResult1.order.umbrellaNumber,
-      pin: '0000', // PIN errado
+      pin: wrongClientPin, // PIN garantidamente diferente do gerado
     });
   } catch (err: any) {
     threwOnWrongPin = true;
@@ -1430,8 +1440,6 @@ async function runAllTests() {
   assert(threwOnWrongPin, 'Backend Ops: Conferência de PIN impede entrega indevida');
 
   // Entrega com PIN correto pelo cliente
-  const clientPin = opsOrderResult1.order.deliveryPin;
-  assert(!!clientPin, 'Backend Ops: PIN gerado no pedido');
   const deliveredOrder = await opsStorage1.confirmOrderReceipt({
     kioskId: kioskCopacabana.id,
     orderId: opsOrderResult1.order.id,
@@ -1713,17 +1721,18 @@ async function runAllTests() {
     assert(Boolean(attendantDeliverRes.errorMessage?.includes('PIN incorreto') || attendantDeliverRes.errorMessage?.includes('exclusivamente pelo próprio cliente') || attendantDeliverRes.errorMessage?.includes('Acesso negado')), 'Fase 3: Mensagem de bloqueio do atendente com PIN incorreto');
 
     // 10.1 Cliente confirma com PIN errado -> REJEITADO
+    const clientPin = createdOrder.deliveryPin || '1234';
+    const wrongClientPinApi = pickDifferentFourDigitPin(clientPin, '0000');
     const clientWrongPinRes = await apiClient.confirmOrderReceipt({
       kioskId: selectedKiosk.id,
       orderId: createdOrder.id,
       umbrellaNumber: 25,
-      pin: '0000',
+      pin: wrongClientPinApi,
     });
     assert(!clientWrongPinRes.success, 'Fase 3: Entrega com PIN incorreto pelo cliente rejeitada');
     assert(Boolean(clientWrongPinRes.errorMessage?.includes('PIN incorreto')), 'Fase 3: Mensagem explicativa de PIN incorreto');
 
     // 11. Cliente confirma com PIN correto -> APROVADO
-    const clientPin = createdOrder.deliveryPin || '1234';
     const correctPinRes = await apiClient.confirmOrderReceipt({
       kioskId: selectedKiosk.id,
       orderId: createdOrder.id,
@@ -2226,18 +2235,19 @@ async function runAllTests() {
     assert(attendantDeliverRes.status === 403, 'Cenário 15: Atendente bloqueado de entregar pedido');
 
     // 6.1. Cliente tenta confirmar com PIN errado -> Retorna erro sem vazar PIN
+    const wrongPin15Attempt1 = pickDifferentFourDigitPin(orderForLockout.deliveryPin, '0001');
     const wrongPinRes = await fetch(`${secBaseUrl}/comandas/confirm-delivery`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${tokenA}`,
       },
-      body: JSON.stringify({ kioskId: kioskA, orderId: orderForLockout.id, umbrellaNumber: 11, pin: '0001' }),
+      body: JSON.stringify({ kioskId: kioskA, orderId: orderForLockout.id, umbrellaNumber: 11, pin: wrongPin15Attempt1 }),
     });
     assert(wrongPinRes.status === 400 || wrongPinRes.status === 403, 'Cenário 15: Entrega com PIN errado retorna erro HTTP');
     const wrongPinJson = await wrongPinRes.json();
     assert(
-      !wrongPinJson.errorMessage?.includes('0001'),
+      !wrongPinJson.errorMessage?.includes(wrongPin15Attempt1),
       'Cenário 15: 6. PIN incorreto nunca aparece na resposta ou nos logs'
     );
     assert(
@@ -2246,24 +2256,26 @@ async function runAllTests() {
     );
 
     // 7. PIN padrão 4321 não é aceito por fallback (2ª tentativa incorreta)
+    const wrongPin15Attempt2 = pickDifferentFourDigitPin(orderForLockout.deliveryPin, '4321');
     const fallbackPinRes = await fetch(`${secBaseUrl}/comandas/confirm-delivery`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${tokenA}`,
       },
-      body: JSON.stringify({ kioskId: kioskA, orderId: orderForLockout.id, umbrellaNumber: 11, pin: '4321' }),
+      body: JSON.stringify({ kioskId: kioskA, orderId: orderForLockout.id, umbrellaNumber: 11, pin: wrongPin15Attempt2 }),
     });
     assert(fallbackPinRes.status === 400 || fallbackPinRes.status === 403, 'Cenário 15: 7. PIN padrão 4321 não é aceito por fallback');
 
     // 8. Após 3 tentativas incorretas, novas tentativas são bloqueadas temporariamente
+    const wrongPin15Attempt3 = pickDifferentFourDigitPin(orderForLockout.deliveryPin, '0003');
     const thirdAttemptRes = await fetch(`${secBaseUrl}/comandas/confirm-delivery`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${tokenA}`,
       },
-      body: JSON.stringify({ kioskId: kioskA, orderId: orderForLockout.id, umbrellaNumber: 11, pin: '0003' }),
+      body: JSON.stringify({ kioskId: kioskA, orderId: orderForLockout.id, umbrellaNumber: 11, pin: wrongPin15Attempt3 }),
     });
     assert(thirdAttemptRes.status === 403, 'Cenário 15: 3ª tentativa incorreta rejeitada');
     const thirdAttemptJson = await thirdAttemptRes.json();
@@ -3976,7 +3988,7 @@ async function runAllTests() {
           kioskId: testOpKiosk,
           orderId: orderStep1.id,
           umbrellaNumber: orderStep1.umbrellaNumber,
-          pin: '9999',
+          pin: pickDifferentFourDigitPin(orderStep1.deliveryPin, '9999'),
         });
       } catch (err: any) {
         wrongPinFailed = err.message.includes('PIN incorreto');
@@ -3990,7 +4002,7 @@ async function runAllTests() {
           kioskId: testOpKiosk,
           orderId: orderStep1.id,
           umbrellaNumber: orderStep1.umbrellaNumber,
-          pin: '2828',
+          pin: pickDifferentFourDigitPin(orderStep1.deliveryPin, '2828'),
         });
       } catch (err: any) {
         otherUmbrellaPinFailed = err.message.includes('PIN incorreto');
@@ -4004,7 +4016,7 @@ async function runAllTests() {
           kioskId: testOpKiosk,
           orderId: orderStep1.id,
           umbrellaNumber: orderStep1.umbrellaNumber,
-          pin: '0000', // 3ª tentativa incorreta
+          pin: pickDifferentFourDigitPin(orderStep1.deliveryPin, '0000'), // 3ª tentativa incorreta
         });
       } catch (err: any) {
         lockoutTriggered = err.message.includes('Limite de 3 tentativas excedido') || err.message.includes('bloqueadas temporariamente');
@@ -4684,7 +4696,16 @@ async function runAllTests() {
         });
         assert(wrongOpRes.status === 403, 'CENÁRIO 21.8: Tentativa de entrega pelo atendente é rejeitada com HTTP 403');
 
-        // 7.1. Cliente tenta confirmar com PIN Incorreto -> Rejeitado com 403
+        // 7.1. Cliente tenta confirmar com PIN Incorreto -> Rejeitado com 403 (obtém PIN via sessão autenticada do cliente)
+        const clientOrdersRes21 = await fetch(
+          `http://127.0.0.1:${pedPort}/api/orders?kioskId=${encodeURIComponent(testKiosk1)}&umbrellaNumber=${targetUmb21}`,
+          { headers: { Authorization: `Bearer ${clientToken21}` } }
+        );
+        const clientOrdersJson21 = await clientOrdersRes21.json();
+        const clientOrder1 = (clientOrdersJson21.orders || []).find((o: any) => o.id === order1Id);
+        const order1Pin = clientOrder1?.deliveryPin || order1Data.order.deliveryPin || '1234';
+        const wrongPin21 = pickDifferentFourDigitPin(order1Pin, '0000');
+
         const wrongPinRes = await fetch(`http://127.0.0.1:${pedPort}/api/comandas/confirm-delivery`, {
           method: 'POST',
           headers: {
@@ -4695,7 +4716,7 @@ async function runAllTests() {
             kioskId: testKiosk1,
             orderId: order1Id,
             umbrellaNumber: targetUmb21,
-            pin: '0000',
+            pin: wrongPin21,
           }),
         });
         const wrongPinData = await wrongPinRes.json();
@@ -4704,14 +4725,7 @@ async function runAllTests() {
           'CENÁRIO 21.8: Tentativa com PIN incorreto é rejeitada com HTTP 403'
         );
 
-        // 8. Tentativa com PIN Correto pelo Cliente -> Sucesso (obtém PIN via sessão autenticada do cliente)
-        const clientOrdersRes21 = await fetch(
-          `http://127.0.0.1:${pedPort}/api/orders?kioskId=${encodeURIComponent(testKiosk1)}&umbrellaNumber=${targetUmb21}`,
-          { headers: { Authorization: `Bearer ${clientToken21}` } }
-        );
-        const clientOrdersJson21 = await clientOrdersRes21.json();
-        const clientOrder1 = (clientOrdersJson21.orders || []).find((o: any) => o.id === order1Id);
-        const order1Pin = clientOrder1?.deliveryPin || order1Data.order.deliveryPin || '1234';
+        // 8. Tentativa com PIN Correto pelo Cliente -> Sucesso
         const correctDeliverRes = await fetch(`http://127.0.0.1:${pedPort}/api/comandas/confirm-delivery`, {
           method: 'POST',
           headers: {

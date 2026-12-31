@@ -305,7 +305,41 @@ async function runTests() {
     // ------------------------------------------------------------------------
     // TESTE 3: Proprietário autenticado envia solicitação (atendente/spoof bloqueados)
     // ------------------------------------------------------------------------
-    console.log('3. Validando envio de solicitação pelo proprietário e rejeição de papéis/spoofing...');
+    console.log('3. Validando leitura vazia, autenticação, envio pelo proprietário e rejeição de papéis/spoofing...');
+    const unauthListRes = await fetch(`${apiBase}/kiosks/me/support-requests`);
+    assert.equal(unauthListRes.status, 401, 'Leitura sem autenticação deve retornar 401');
+
+    const waiterListRes = await fetch(`${apiBase}/kiosks/me/support-requests`, {
+      headers: { Authorization: `Bearer ${waiterAToken}` },
+    });
+    assert.equal(waiterListRes.status, 403, 'Atendente não pode listar solicitações do proprietário');
+
+    const emptyListRes = await fetch(`${apiBase}/kiosks/me/support-requests`, {
+      headers: { Authorization: `Bearer ${ownerAToken}` },
+    });
+    assert.equal(emptyListRes.status, 200, 'Leitura sem solicitações deve retornar HTTP 200');
+    const emptyListJson = (await emptyListRes.json()) as any;
+    assert.equal(emptyListJson.success, true);
+    assert.equal(emptyListJson.count, 0);
+    assert.deepEqual(emptyListJson.requests, []);
+
+    const { KioskFaleConoscoScreen } = await import('../src/components/kiosk/KioskFaleConoscoScreen.js');
+    const emptyScreenHtml = renderToStaticMarkup(
+      React.createElement(KioskFaleConoscoScreen, {
+        activeKiosk: kioskA,
+        ownerName: 'Dono Alpha',
+      })
+    );
+    assert.ok(
+      emptyScreenHtml.includes('fale-conosco-empty'),
+      'Tela Fale Conosco deve exibir estado vazio sem erro quando não há solicitações'
+    );
+    assert.ok(
+      !emptyScreenHtml.includes('fale-conosco-load-error') &&
+        !emptyScreenHtml.includes('Erro ao carregar solicitações do quiosque.'),
+      'Estado vazio não pode exibir mensagem de erro'
+    );
+
     const waiterReqRes = await fetch(`${apiBase}/kiosks/me/support-requests`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${waiterAToken}` },
@@ -402,6 +436,16 @@ async function runTests() {
       headers: { Authorization: `Bearer ${ownerBToken}` },
     });
     assert.equal(crossListRes.status, 403, 'Proprietário B não pode listar solicitações do Quiosque A');
+
+    const crossQueryListRes = await fetch(
+      `${apiBase}/kiosks/me/support-requests?kioskId=${encodeURIComponent(kioskA.id)}`,
+      { headers: { Authorization: `Bearer ${ownerBToken}` } }
+    );
+    assert.equal(
+      crossQueryListRes.status,
+      403,
+      'Proprietário B não pode contornar isolamento via query string kioskId'
+    );
 
     // ------------------------------------------------------------------------
     // TESTE 5: Acesso exclusivo de superadmin à API administrativa
@@ -535,28 +579,158 @@ async function runTests() {
     assert.ok(actions.has('kiosk_profile_change_approved'));
 
     // ------------------------------------------------------------------------
-    // EXTRA: Paridade PostgreSQL (PGlite + Migration 020)
+    // EXTRA: Paridade PostgreSQL (PGlite + Migrations 020/021 + role praiapay_app)
     // ------------------------------------------------------------------------
-    console.log('10. Validando paridade no PostgreSQL (PGlite + migração 020)...');
+    console.log('10. Validando paridade e privilégios mínimos no PostgreSQL (PGlite + migrações 020/021)...');
+    await pgHandle.pool.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'praiapay_app') THEN
+          CREATE ROLE praiapay_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+        END IF;
+      END $$;
+    `);
     await runPendingMigrations(pgHandle.pool);
+
+    const privCheck = await pgHandle.pool.query(`
+      SELECT
+        has_table_privilege('praiapay_app', 'public.kiosk_support_requests', 'SELECT') AS req_sel,
+        has_table_privilege('praiapay_app', 'public.kiosk_support_requests', 'INSERT') AS req_ins,
+        has_table_privilege('praiapay_app', 'public.kiosk_support_requests', 'UPDATE') AS req_upd,
+        has_table_privilege('praiapay_app', 'public.kiosk_support_requests', 'DELETE') AS req_del,
+        has_table_privilege('praiapay_app', 'public.kiosk_support_requests', 'TRUNCATE') AS req_trunc,
+        has_table_privilege('praiapay_app', 'public.kiosk_support_requests', 'REFERENCES') AS req_ref,
+        has_table_privilege('praiapay_app', 'public.kiosk_support_requests', 'TRIGGER') AS req_trig,
+        has_table_privilege('praiapay_app', 'public.kiosk_support_request_events', 'SELECT') AS evt_sel,
+        has_table_privilege('praiapay_app', 'public.kiosk_support_request_events', 'INSERT') AS evt_ins,
+        has_table_privilege('praiapay_app', 'public.kiosk_support_request_events', 'UPDATE') AS evt_upd,
+        has_table_privilege('praiapay_app', 'public.kiosk_support_request_events', 'DELETE') AS evt_del,
+        EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_class c
+          CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) acl
+          WHERE c.oid IN ('public.kiosk_support_requests'::regclass, 'public.kiosk_support_request_events'::regclass)
+            AND acl.grantee = 0
+        ) AS public_has_any
+    `);
+    assert.deepEqual(privCheck.rows[0], {
+      req_sel: true,
+      req_ins: true,
+      req_upd: true,
+      req_del: false,
+      req_trunc: false,
+      req_ref: false,
+      req_trig: false,
+      evt_sel: true,
+      evt_ins: true,
+      evt_upd: false,
+      evt_del: false,
+      public_has_any: false,
+    });
+
     const pgStorage = new PostgresOperationsStorage(pgHandle.pool);
     await pgStorage.createKiosk(makeKiosk('kiosk-pg-sr-1', 'KPGSR1', 'Quiosque PG Sol'));
+    await pgStorage.createKiosk(makeKiosk('kiosk-pg-sr-2', 'KPGSR2', 'Quiosque PG Lua'));
 
-    const pgReq = await pgStorage.createKioskSupportRequest({
+    // Concede privilégios mínimos apenas às tabelas auxiliares usadas nos fluxos sob praiapay_app
+    await pgHandle.pool.query(
+      'GRANT SELECT ON TABLE public.kiosks TO praiapay_app; GRANT SELECT, INSERT ON TABLE public.attendant_audit_log, public.admin_audit_log TO praiapay_app;'
+    );
+
+    // Simula runtime Cloud SQL PG 18 conectado como praiapay_app (não-owner)
+    await pgHandle.pool.query('SET ROLE praiapay_app');
+    try {
+      const pgEmpty = await pgStorage.listKioskSupportRequestsForKiosk('kiosk-pg-sr-1');
+      assert.deepEqual(pgEmpty, [], 'Leitura vazia sob praiapay_app deve retornar [] sem erro');
+
+      const pgReq = await pgStorage.createKioskSupportRequest({
+        kioskId: 'kiosk-pg-sr-1',
+        ownerOperatorId: 'op_pg_1',
+        ownerName: 'Dono PG',
+        requestType: 'alteracao_cadastro',
+        subject: 'Alterar nome PG',
+        description: 'Atualizar nome fantasia do quiosque no PostgreSQL.',
+        proposedChanges: { name: 'Quiosque PG Estrela' },
+      });
+      assert.equal(pgReq.status, 'pendente');
+
+      const pgList1 = await pgStorage.listKioskSupportRequestsForKiosk('kiosk-pg-sr-1');
+      const pgList2 = await pgStorage.listKioskSupportRequestsForKiosk('kiosk-pg-sr-2');
+      assert.equal(pgList1.length, 1);
+      assert.equal(pgList2.length, 0, 'Isolamento entre quiosques deve ser preservado no PostgreSQL');
+      assert.equal(await pgStorage.getKioskSupportUnreadCountForAdmin(), 1);
+
+      const pgAdminList = await pgStorage.listAllKioskSupportRequestsForAdmin({ status: 'todos' });
+      assert.equal(pgAdminList.length, 1);
+
+      const pgReplied = await pgStorage.replyKioskSupportRequest({
+        requestId: pgReq.id,
+        message: 'Recebemos sua solicitação e estamos analisando.',
+        markStatus: 'respondida',
+        adminId: superadmin.id,
+        adminName: superadmin.name,
+        adminEmail: superadmin.email,
+      });
+      assert.equal(pgReplied.status, 'respondida');
+      assert.equal(await pgStorage.getKioskSupportUnreadCountForAdmin(), 0);
+
+      await assert.rejects(
+        () => pgHandle.pool.query('DELETE FROM public.kiosk_support_requests'),
+        (err: any) => err?.code === '42501',
+        'praiapay_app não pode excluir solicitações'
+      );
+      await assert.rejects(
+        () => pgHandle.pool.query("UPDATE public.kiosk_support_request_events SET message = 'hack'"),
+        (err: any) => err?.code === '42501',
+        'praiapay_app não pode alterar eventos append-only'
+      );
+    } finally {
+      await pgHandle.pool.query('RESET ROLE');
+    }
+
+    // Testa reparo via migração 021 em banco onde 020 foi aplicada sem grants para praiapay_app
+    await pgHandle.pool.query(`
+      REVOKE ALL ON TABLE public.kiosk_support_requests, public.kiosk_support_request_events FROM praiapay_app;
+      DELETE FROM public.schema_migrations WHERE version = '021_kiosk_support_requests_grants';
+    `);
+    await pgHandle.pool.query('SET ROLE praiapay_app');
+    try {
+      await assert.rejects(
+        () => pgStorage.listKioskSupportRequestsForKiosk('kiosk-pg-sr-1'),
+        (err: any) => err?.code === '42501',
+        'Antes da 021, praiapay_app recebe erro 42501 (causa raiz reproduzida)'
+      );
+    } finally {
+      await pgHandle.pool.query('RESET ROLE');
+    }
+    const repairResult = await runPendingMigrations(pgHandle.pool);
+    assert.ok(
+      repairResult.applied.includes('021_kiosk_support_requests_grants'),
+      'Migração 021 deve ser aplicada para reparar permissões faltantes'
+    );
+    await pgHandle.pool.query('SET ROLE praiapay_app');
+    try {
+      const repairedList = await pgStorage.listKioskSupportRequestsForKiosk('kiosk-pg-sr-1');
+      assert.equal(repairedList.length, 1, 'Após a 021, praiapay_app consegue ler normalmente');
+    } finally {
+      await pgHandle.pool.query('RESET ROLE');
+    }
+    const idempotentResult = await runPendingMigrations(pgHandle.pool);
+    assert.equal(idempotentResult.applied.length, 0, 'Reexecução das migrações deve ser idempotente');
+
+    // Aprovação cadastral completa no PostgreSQL (owner/admin)
+    const pgReqForApproval = await pgStorage.createKioskSupportRequest({
       kioskId: 'kiosk-pg-sr-1',
       ownerOperatorId: 'op_pg_1',
       ownerName: 'Dono PG',
       requestType: 'alteracao_cadastro',
-      subject: 'Alterar nome PG',
-      description: 'Atualizar nome fantasia do quiosque no PostgreSQL.',
+      subject: 'Aprovar nome PG',
+      description: 'Atualizar nome fantasia do quiosque após aprovação explícita.',
       proposedChanges: { name: 'Quiosque PG Estrela' },
     });
-    assert.equal(pgReq.status, 'pendente');
-    assert.equal(await pgStorage.getKioskSupportUnreadCountForAdmin(), 1);
     assert.equal((await pgStorage.getKiosk('kiosk-pg-sr-1'))?.name, 'Quiosque PG Sol');
-
     const pgApproved = await pgStorage.approveKioskProfileChangeRequest({
-      requestId: pgReq.id,
+      requestId: pgReqForApproval.id,
       adminId: superadmin.id,
       adminName: superadmin.name,
       adminEmail: superadmin.email,
@@ -564,9 +738,50 @@ async function runTests() {
     });
     assert.equal(pgApproved.kiosk.name, 'Quiosque PG Estrela');
     assert.equal(pgApproved.request.previousSnapshot?.name, 'Quiosque PG Sol');
-    assert.equal(await pgStorage.getKioskSupportUnreadCountForAdmin(), 0);
 
-    console.log('\n✅ TODOS OS 10 TESTES DE SOLICITAÇÕES, APROVAÇÃO E BLOQUEIO PASSARAM!');
+    // ------------------------------------------------------------------------
+    // TESTE 11: Classificação segura de erros PG 42501 / 42P01 na API
+    // ------------------------------------------------------------------------
+    console.log('11. Validando classificação HTTP 503 para erros PG 42501 e 42P01...');
+    const { OperationsStorageFactory } = await import('../src/server/storage/storageFactory.js');
+    const originalStorage = OperationsStorageFactory.getStorage();
+    try {
+      OperationsStorageFactory.setTestStorageOverride(
+        Object.assign(Object.create(Object.getPrototypeOf(originalStorage)), originalStorage, {
+          listKioskSupportRequestsForKiosk: async () => {
+            const err: any = new Error('permission denied for table kiosk_support_requests');
+            err.code = '42501';
+            throw err;
+          },
+        })
+      );
+      const permErrRes = await fetch(`${apiBase}/kiosks/me/support-requests`, {
+        headers: { Authorization: `Bearer ${ownerAToken}` },
+      });
+      assert.equal(permErrRes.status, 503);
+      const permErrJson = (await permErrRes.json()) as any;
+      assert.equal(permErrJson.errorCode, 'SUPPORT_DB_PERMISSION_DENIED');
+
+      OperationsStorageFactory.setTestStorageOverride(
+        Object.assign(Object.create(Object.getPrototypeOf(originalStorage)), originalStorage, {
+          listKioskSupportRequestsForKiosk: async () => {
+            const err: any = new Error('relation "kiosk_support_requests" does not exist');
+            err.code = '42P01';
+            throw err;
+          },
+        })
+      );
+      const schemaErrRes = await fetch(`${apiBase}/kiosks/me/support-requests`, {
+        headers: { Authorization: `Bearer ${ownerAToken}` },
+      });
+      assert.equal(schemaErrRes.status, 503);
+      const schemaErrJson = (await schemaErrRes.json()) as any;
+      assert.equal(schemaErrJson.errorCode, 'SUPPORT_SCHEMA_NOT_READY');
+    } finally {
+      OperationsStorageFactory.setTestStorageOverride(originalStorage);
+    }
+
+    console.log('\n✅ TODOS OS TESTES DE SOLICITAÇÕES, LEITURA, ISOLAMENTO E POSTGRESQL PASSARAM!');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await pgHandle.cleanup();

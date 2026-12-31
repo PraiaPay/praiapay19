@@ -1305,11 +1305,62 @@ async function createOwnerSupportRequestHandler(req: Request, res: Response) {
         errorMessage: 'Campos cadastrais propostos inválidos.',
       });
     }
-    return res.status(500).json({
+    const classified = classifyKioskSupportStorageError(
+      err,
+      'POST /api/kiosks/me/support-requests',
+      'Erro ao enviar solicitação para a administração.'
+    );
+    return res.status(classified.statusCode).json({
       success: false,
-      errorMessage: 'Erro ao enviar solicitação para a administração.',
+      ...(classified.errorCode ? { errorCode: classified.errorCode } : {}),
+      errorMessage: classified.errorMessage,
     });
   }
+}
+
+function classifyKioskSupportStorageError(
+  err: unknown,
+  context: string,
+  fallbackMessage: string
+): { statusCode: number; errorCode?: string; errorMessage: string } {
+  const errObj = err as { code?: string; message?: string } | null | undefined;
+  const pgCode = typeof errObj?.code === 'string' ? errObj.code : '';
+  const rawMessage = err instanceof Error ? err.message : String(err || '');
+
+  console.error(`[KIOSK_SUPPORT_ERROR] ${context}`, {
+    code: pgCode || undefined,
+    message: sanitizeErrorMessage(err, fallbackMessage),
+  });
+
+  if (
+    pgCode === '42P01' ||
+    /relation\s+"?(?:public\.)?kiosk_support_request/i.test(rawMessage) ||
+    /no such table:\s*kiosk_support_request/i.test(rawMessage)
+  ) {
+    return {
+      statusCode: 503,
+      errorCode: 'SUPPORT_SCHEMA_NOT_READY',
+      errorMessage:
+        'O canal Fale Conosco aguarda a aplicação da migração do banco de dados.',
+    };
+  }
+
+  if (
+    pgCode === '42501' ||
+    /permission denied for table\s+(?:public\.)?kiosk_support_request/i.test(rawMessage)
+  ) {
+    return {
+      statusCode: 503,
+      errorCode: 'SUPPORT_DB_PERMISSION_DENIED',
+      errorMessage:
+        'Permissão de banco pendente para acessar as solicitações do quiosque.',
+    };
+  }
+
+  return {
+    statusCode: 500,
+    errorMessage: fallbackMessage,
+  };
 }
 
 async function listOwnerSupportRequestsHandler(req: Request, res: Response) {
@@ -1330,9 +1381,15 @@ async function listOwnerSupportRequestsHandler(req: Request, res: Response) {
       requests,
     });
   } catch (err: unknown) {
-    return res.status(500).json({
+    const classified = classifyKioskSupportStorageError(
+      err,
+      'GET /api/kiosks/me/support-requests',
+      'Erro ao carregar solicitações do quiosque.'
+    );
+    return res.status(classified.statusCode).json({
       success: false,
-      errorMessage: 'Erro ao carregar solicitações do quiosque.',
+      ...(classified.errorCode ? { errorCode: classified.errorCode } : {}),
+      errorMessage: classified.errorMessage,
     });
   }
 }

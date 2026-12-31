@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Send,
   RefreshCw,
@@ -74,27 +74,40 @@ export const KioskFaleConoscoScreen: React.FC<KioskFaleConoscoScreenProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [loadErrorMsg, setLoadErrorMsg] = useState<string | null>(null);
+  const [loadAuthRequired, setLoadAuthRequired] = useState(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
 
   const sessionMeta = operationsApiClient.getOperatorSessionMeta(activeKiosk.id);
   const displayOwnerName = ownerName || sessionMeta?.operatorName || 'Proprietário autenticado';
 
   const loadRequests = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setIsLoading(true);
-    setErrorMsg(null);
+    setLoadErrorMsg(null);
+    setLoadAuthRequired(false);
     try {
       const res = await operationsApiClient.listSupportRequests(activeKiosk.id);
-      if (!res.success || !res.data) {
-        setErrorMsg(res.errorMessage || 'Não foi possível carregar suas solicitações.');
+      if (seq !== loadSeqRef.current) return;
+      if (!res.success || !Array.isArray(res.data)) {
+        setLoadErrorMsg(res.errorMessage || 'Não foi possível carregar suas solicitações.');
+        setLoadAuthRequired(res.statusCode === 401);
         return;
       }
       setRequests(res.data);
     } finally {
-      setIsLoading(false);
+      if (seq === loadSeqRef.current) {
+        setIsLoading(false);
+      }
     }
   }, [activeKiosk.id]);
 
   useEffect(() => {
+    setRequests([]);
+    setExpandedId(null);
+    setLoadErrorMsg(null);
+    setLoadAuthRequired(false);
     void loadRequests();
   }, [loadRequests]);
 
@@ -168,6 +181,8 @@ export const KioskFaleConoscoScreen: React.FC<KioskFaleConoscoScreenProps> = ({
         `Solicitação enviada com sucesso! Protocolo: ${res.data.protocol}. Nenhuma alteração cadastral é aplicada sem aprovação explícita da administração.`
       );
       setRequests((prev) => [res.data!, ...prev]);
+      setLoadErrorMsg(null);
+      setLoadAuthRequired(false);
       setExpandedId(res.data.id);
     } finally {
       setIsSubmitting(false);
@@ -380,12 +395,35 @@ export const KioskFaleConoscoScreen: React.FC<KioskFaleConoscoScreenProps> = ({
           </button>
         </div>
 
-        {isLoading && requests.length === 0 ? (
+        {loadErrorMsg ? (
+          <div
+            role="alert"
+            data-testid="fale-conosco-load-error"
+            className="p-3.5 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-semibold space-y-2"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{loadErrorMsg}</span>
+            </div>
+            {loadAuthRequired && onOpenAccessModal && (
+              <button
+                type="button"
+                onClick={onOpenAccessModal}
+                className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 border border-amber-600 text-slate-950 text-[11px] font-black cursor-pointer"
+              >
+                Entrar como Proprietário
+              </button>
+            )}
+          </div>
+        ) : isLoading && requests.length === 0 ? (
           <div className="p-4 rounded-2xl bg-white border border-slate-200 text-center text-xs text-slate-500">
             Carregando solicitações...
           </div>
         ) : requests.length === 0 ? (
-          <div className="p-4 rounded-2xl bg-white border border-slate-200 text-center text-xs text-slate-600">
+          <div
+            data-testid="fale-conosco-empty"
+            className="p-4 rounded-2xl bg-white border border-slate-200 text-center text-xs text-slate-600"
+          >
             Nenhuma solicitação enviada por este quiosque ainda.
           </div>
         ) : (

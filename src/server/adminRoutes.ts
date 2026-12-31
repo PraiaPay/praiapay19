@@ -3013,6 +3013,51 @@ const ALLOWED_SUPPORT_REQUEST_STATUSES = new Set([
   'recusada',
 ]);
 
+function classifyAdminSupportStorageError(
+  err: unknown,
+  context: string,
+  fallbackMessage: string
+): { statusCode: number; errorCode?: string; errorMessage: string } {
+  const errObj = err as { code?: string; message?: string } | null | undefined;
+  const pgCode = typeof errObj?.code === 'string' ? errObj.code : '';
+  const rawMessage = err instanceof Error ? err.message : String(err || '');
+
+  console.error(`[ADMIN_KIOSK_SUPPORT_ERROR] ${context}`, {
+    code: pgCode || undefined,
+    message: sanitizeErrorMessage(err, fallbackMessage),
+  });
+
+  if (
+    pgCode === '42P01' ||
+    /relation\s+"?(?:public\.)?kiosk_support_request/i.test(rawMessage) ||
+    /no such table:\s*kiosk_support_request/i.test(rawMessage)
+  ) {
+    return {
+      statusCode: 503,
+      errorCode: 'SUPPORT_SCHEMA_NOT_READY',
+      errorMessage:
+        'O módulo de solicitações aguarda a aplicação da migração do banco de dados.',
+    };
+  }
+
+  if (
+    pgCode === '42501' ||
+    /permission denied for table\s+(?:public\.)?kiosk_support_request/i.test(rawMessage)
+  ) {
+    return {
+      statusCode: 503,
+      errorCode: 'SUPPORT_DB_PERMISSION_DENIED',
+      errorMessage:
+        'Permissão de banco pendente para acessar as solicitações dos quiosques.',
+    };
+  }
+
+  return {
+    statusCode: 500,
+    errorMessage: sanitizeErrorMessage(err, fallbackMessage),
+  };
+}
+
 adminRouter.get(
   '/kiosk-requests/unread-count',
   requirePlatformAdminAuth,
@@ -3028,9 +3073,15 @@ adminRouter.get(
       const unreadCount = await operationsStorage.getKioskSupportUnreadCountForAdmin();
       return res.status(200).json({ success: true, unreadCount });
     } catch (err: any) {
-      return res.status(500).json({
+      const classified = classifyAdminSupportStorageError(
+        err,
+        'GET /api/admin/kiosk-requests/unread-count',
+        'Erro ao consultar contador de solicitações.'
+      );
+      return res.status(classified.statusCode).json({
         success: false,
-        errorMessage: sanitizeErrorMessage(err, 'Erro ao consultar contador de solicitações.'),
+        ...(classified.errorCode ? { errorCode: classified.errorCode } : {}),
+        errorMessage: classified.errorMessage,
       });
     }
   }
@@ -3077,9 +3128,15 @@ adminRouter.get(
         requests,
       });
     } catch (err: any) {
-      return res.status(500).json({
+      const classified = classifyAdminSupportStorageError(
+        err,
+        'GET /api/admin/kiosk-requests',
+        'Erro ao listar solicitações dos quiosques.'
+      );
+      return res.status(classified.statusCode).json({
         success: false,
-        errorMessage: sanitizeErrorMessage(err, 'Erro ao listar solicitações dos quiosques.'),
+        ...(classified.errorCode ? { errorCode: classified.errorCode } : {}),
+        errorMessage: classified.errorMessage,
       });
     }
   }

@@ -110,7 +110,11 @@ async function runTests() {
 
     // Aplica a migração 019 via migrador oficial (BEGIN/COMMIT + pg_advisory_lock)
     const migRes = await runPendingMigrations(pg1.pool, MIGRATIONS_DIR);
-    assert.deepEqual(migRes.applied, ['019_financial_module_and_cash_modality']);
+    assert.deepEqual(migRes.applied, [
+      '019_financial_module_and_cash_modality',
+      '020_kiosk_support_requests',
+      '021_kiosk_support_requests_grants',
+    ]);
 
     // checkSchemaReady deve agora retornar true
     const readyAfter = await checkSchemaReady(pg1.pool, MIGRATIONS_DIR);
@@ -585,7 +589,11 @@ async function runTests() {
 
     // Aplica a migração 019 como migrador NÃO-superusuário (deve usar CREATE temporário e revogar!)
     const migRes4 = await runPendingMigrations(pg4.pool, MIGRATIONS_DIR);
-    assert.deepEqual(migRes4.applied, ['019_financial_module_and_cash_modality']);
+    assert.deepEqual(migRes4.applied, [
+      '019_financial_module_and_cash_modality',
+      '020_kiosk_support_requests',
+      '021_kiosk_support_requests_grants',
+    ]);
 
     // Verifica que AMBOS os objetos (tabela e função) pertencem a `praiapay_audit_owner`
     const owners4 = await pg4.pool.query(

@@ -172,6 +172,10 @@ function buildWizardTestKiosk(totalAmount = 100.0, subtotal = 100.0, tipAmount =
         checkInTime: '11:00',
         registeredDeviceId: 'dev_client_7',
         billClosing: {
+          requestId: 'req_close_pos_modalities_7',
+          origin: 'cliente',
+          requestedByRole: 'cliente',
+          closingType: 'consumo',
           requestedAt: '13:00',
           subtotal,
           tipIncluded: tipAmount > 0,

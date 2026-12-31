@@ -3599,13 +3599,51 @@ async function runAllTests() {
         'Comanda com consumo entregue e não pago tem a liberação bloqueada'
       );
 
-      // H. Finaliza a comanda e libera com sucesso
+      // H. Registra solicitação legítima de fechamento pela sessão autenticada do cliente antes de finalizar
+      const umb29BeforeClose = await sqliteOperationsStorage.getUmbrella(testOpKiosk, targetUmb2);
+      assert(
+        Boolean(umb29BeforeClose && umb29BeforeClose.activeSaleId),
+        'Guarda-sol #29 possui sessão ativa (activeSaleId) antes da solicitação de fechamento'
+      );
+      const clientToken29 = sessionService.createComandaToken({
+        kioskId: testOpKiosk,
+        umbrellaNumber: targetUmb2,
+        phoneHash: phoneHash29,
+        activeSaleId: umb29BeforeClose!.activeSaleId!,
+      });
+      const clientCloseReqRes = await fetch(`http://127.0.0.1:${port}/api/comandas/request-closing`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${clientToken29}`,
+        },
+        body: JSON.stringify({
+          kioskId: testOpKiosk,
+          umbrellaNumber: targetUmb2,
+          peopleCount: 2,
+          tipIncluded: false,
+          paymentMethod: 'card_100',
+        }),
+      });
+      const clientCloseReqJson = await clientCloseReqRes.json();
+      assert(
+        Boolean(
+          clientCloseReqRes.status === 200 &&
+            clientCloseReqJson.success === true &&
+            clientCloseReqJson.umbrella?.billClosing?.origin === 'cliente' &&
+            clientCloseReqJson.umbrella?.billClosing?.requestedByRole === 'cliente' &&
+            clientCloseReqJson.umbrella?.billClosing?.requestId
+        ),
+        `Solicitação legítima de fechamento do cliente registrada com sucesso (status ${clientCloseReqRes.status})`
+      );
+
       await sqliteOperationsStorage.finalizeBillClosing({
         kioskId: testOpKiosk,
         umbrellaNumber: targetUmb2,
         paymentEntries: [{ modality: 'debito', amount: 150.0 }],
         posAmountReceived: 150.0,
         posDifference: 0,
+        closingRequestId: clientCloseReqJson.umbrella.billClosing.requestId,
       });
       const releaseAfterPaid = await client.releaseUmbrella({
         kioskId: testOpKiosk,
@@ -4922,7 +4960,7 @@ async function runAllTests() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${opToken21}`,
+            Authorization: `Bearer ${clientToken21}`,
           },
           body: JSON.stringify({
             kioskId: testKiosk1,

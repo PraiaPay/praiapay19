@@ -33,6 +33,7 @@ import { OrderItemEntry, UmbrellaSession } from '../data/kiosksData.js';
 import { getClientIp } from './utils/clientIp.js';
 import { validateDocument } from '../utils/documentValidator.js';
 import { normalizePairingCode } from '../utils/pairingCode.js';
+import { sanitizeProposedKioskChanges } from '../utils/kioskSupportRequests.js';
 import {
   maskPhone,
   sanitizeClosedReceiptForHttp,
@@ -1139,175 +1140,50 @@ operationsRouter.get('/kiosks/:kioskId', async (req: Request, res: Response) => 
 
 /**
  * PATCH / PUT /api/kiosks/:kioskId
- * Atualiza os dados cadastrais do quiosque de forma transacional e auditada:
- * - Exige sessão autenticada exclusiva de proprietário do próprio quiosque.
- * - Atualiza exclusivamente campos cadastrais permitidos (nunca altera regras financeiras, status ou comissões).
- * - Registra trilha de auditoria sanitizada em attendant_audit_log.
+ * Bloqueado por política de segurança: proprietários e operadores não podem alterar
+ * diretamente os dados cadastrais do quiosque via API. Qualquer alteração deve ser
+ * solicitada pelo canal "Fale Conosco" e aprovada explicitamente por um superadmin.
  */
 async function updateKioskProfileHandler(req: Request, res: Response) {
-  try {
-    const authSession = (req as any).operatorSession as OperatorSessionPayload | undefined;
-    if (!authSession || authSession.role !== 'proprietario') {
-      return res.status(403).json({
-        success: false,
-        errorCode: 'OWNER_ONLY_SETTINGS_ACCESS',
-        errorMessage: OWNER_ONLY_SETTINGS_ERROR_MESSAGE,
-      });
-    }
-
-    if (typeof operationsStorage.updateKioskProfile !== 'function') {
-      return res.status(501).json({
-        success: false,
-        errorMessage: 'Atualização cadastral de quiosque não suportada pelo adaptador atual.',
-      });
-    }
-
-    const cleanKioskId = String(req.params.kioskId || '').trim();
-    const body = (req.body && typeof req.body === 'object') ? req.body : {};
-
-    const name = typeof body.name === 'string' ? body.name.trim() : '';
-    const legalName = typeof body.legalName === 'string' ? body.legalName.trim() : '';
-    const documentType = body.documentType === 'CPF' ? 'CPF' : body.documentType === 'CNPJ' ? 'CNPJ' : null;
-    const documentNumber = typeof body.documentNumber === 'string' ? body.documentNumber.trim() : '';
-    const beach = typeof body.beach === 'string' ? body.beach.trim() : '';
-    const cep = typeof body.cep === 'string' ? body.cep.trim() : '';
-    const street = typeof body.street === 'string' ? body.street.trim() : '';
-    const number = typeof body.number === 'string' ? body.number.trim() : '';
-    const neighborhood = typeof body.neighborhood === 'string' ? body.neighborhood.trim() : '';
-    const complement = typeof body.complement === 'string' ? body.complement.trim() : '';
-    const referencePoint = typeof body.referencePoint === 'string' ? body.referencePoint.trim() : '';
-    const address = typeof body.address === 'string' ? body.address.trim() : '';
-    const city = typeof body.city === 'string' ? body.city.trim() : '';
-    const state = typeof body.state === 'string' ? body.state.trim().toUpperCase() : '';
-    const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
-    const whatsapp = typeof body.whatsapp === 'string' ? body.whatsapp.trim() : '';
-    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-    const managerName = typeof body.managerName === 'string' ? body.managerName.trim() : '';
-
-    if (!name) {
-      return res.status(400).json({ success: false, errorMessage: 'Nome Fantasia do quiosque é obrigatório.' });
-    }
-    if (!legalName) {
-      return res.status(400).json({ success: false, errorMessage: 'Razão Social ou Nome do Titular é obrigatório.' });
-    }
-    if (!documentType) {
-      return res.status(400).json({ success: false, errorMessage: 'Tipo de inscrição inválido (informe CPF ou CNPJ).' });
-    }
-    const docCheck = validateDocument(documentNumber, documentType);
-    if (!docCheck.isValid) {
-      return res.status(400).json({
-        success: false,
-        errorMessage: docCheck.errorMessage || `Informe um ${documentType} válido.`,
-      });
-    }
-    if (!beach) {
-      return res.status(400).json({ success: false, errorMessage: 'Praia / Orla é obrigatória.' });
-    }
-    if (cep && cep.replace(/\D/g, '').length !== 8) {
-      return res.status(400).json({ success: false, errorMessage: 'CEP inválido. Informe 8 dígitos numéricos.' });
-    }
-    if ((!street || !number || !neighborhood) && !address) {
-      return res.status(400).json({
-        success: false,
-        errorMessage: 'Endereço completo (rua, número e bairro) é obrigatório.',
-      });
-    }
-    if (!city) {
-      return res.status(400).json({ success: false, errorMessage: 'Cidade é obrigatória.' });
-    }
-    if (!/^[A-Z]{2}$/.test(state)) {
-      return res.status(400).json({ success: false, errorMessage: 'Estado (UF) inválido.' });
-    }
-    if (!managerName) {
-      return res.status(400).json({ success: false, errorMessage: 'Nome do responsável é obrigatório.' });
-    }
-    if (!whatsapp && !phone) {
-      return res.status(400).json({
-        success: false,
-        errorMessage: 'WhatsApp ou telefone do responsável é obrigatório.',
-      });
-    }
-    const whatsappDigits = whatsapp.replace(/\D/g, '');
-    if (whatsapp && (whatsappDigits.length < 10 || whatsappDigits.length > 11)) {
-      return res.status(400).json({
-        success: false,
-        errorMessage: 'WhatsApp inválido. Informe DDD e número com 10 ou 11 dígitos.',
-      });
-    }
-    const phoneDigits = phone.replace(/\D/g, '');
-    if (phone && (phoneDigits.length < 10 || phoneDigits.length > 11)) {
-      return res.status(400).json({
-        success: false,
-        errorMessage: 'Telefone inválido. Informe DDD e número com 10 ou 11 dígitos.',
-      });
-    }
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      return res.status(400).json({ success: false, errorMessage: 'E-mail do responsável inválido.' });
-    }
-
-    const headerDeviceId =
-      typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'].trim() : undefined;
-
-    const updatedKiosk = await operationsStorage.updateKioskProfile({
-      kioskId: cleanKioskId,
-      name,
-      legalName,
-      documentType,
-      documentNumber,
-      beach,
-      cep: cep || undefined,
-      street: street || undefined,
-      number: number || undefined,
-      neighborhood: neighborhood || undefined,
-      complement: complement || undefined,
-      referencePoint: referencePoint || undefined,
-      address: address || undefined,
-      city,
-      state,
-      phone,
-      whatsapp: whatsapp || undefined,
-      email,
-      managerName,
-      performedByOperatorId: authSession.operatorId || authSession.attendantId,
-      performedByRole: authSession.role,
-      deviceId: authSession.deviceId || headerDeviceId,
-      clientIp: getClientIp(req),
-    });
-
-    return res.status(200).json({
-      success: true,
-      kiosk: {
-        ...updatedKiosk,
-        umbrellas: Array.isArray(updatedKiosk.umbrellas)
-          ? updatedKiosk.umbrellas.map((u) => sanitizeUmbrellaForHttp(u, { includeDeviceId: false }))
-          : [],
-      },
-    });
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : '';
-    if (message === 'QUIOSQUE_NAO_ENCONTRADO') {
-      return res.status(404).json({ success: false, errorMessage: 'Quiosque não encontrado.' });
-    }
-    if (message.startsWith('DOCUMENTO_INVALIDO:')) {
-      return res.status(400).json({
-        success: false,
-        errorMessage: message.slice('DOCUMENTO_INVALIDO:'.length) || 'Documento inválido.',
-      });
-    }
-    if (message === 'CEP_INVALIDO') {
-      return res.status(400).json({ success: false, errorMessage: 'CEP inválido. Informe 8 dígitos numéricos.' });
-    }
-    if (message === 'DADOS_CADASTRAIS_OBRIGATORIOS') {
-      return res.status(400).json({
-        success: false,
-        errorMessage: 'Preencha todos os campos cadastrais obrigatórios.',
-      });
-    }
-    return res.status(500).json({
+  const authSession = (req as any).operatorSession as OperatorSessionPayload | undefined;
+  if (!authSession || authSession.role !== 'proprietario') {
+    return res.status(403).json({
       success: false,
-      errorMessage: 'Erro ao salvar dados cadastrais do quiosque no servidor.',
+      errorCode: 'OWNER_ONLY_SETTINGS_ACCESS',
+      errorMessage: OWNER_ONLY_SETTINGS_ERROR_MESSAGE,
     });
   }
+
+  const targetKioskId = String(authSession.kioskId || req.params.kioskId || '').trim();
+  const attemptedFields =
+    req.body && typeof req.body === 'object' ? Object.keys(req.body).slice(0, 30) : [];
+
+  try {
+    if (targetKioskId && typeof operationsStorage.recordAuditLog === 'function') {
+      await operationsStorage.recordAuditLog({
+        kioskId: targetKioskId,
+        action: 'blocked_direct_kiosk_profile_edit',
+        performedById: authSession.operatorId || authSession.attendantId,
+        performedByRole: authSession.role,
+        deviceId: authSession.deviceId,
+        clientIp: getClientIp(req),
+        details: JSON.stringify({
+          method: req.method,
+          attemptedFields,
+          reason: 'DIRECT_KIOSK_EDIT_FORBIDDEN',
+        }),
+      });
+    }
+  } catch {
+    // Auditoria não deve transformar bloqueio 403 em erro 500
+  }
+
+  return res.status(403).json({
+    success: false,
+    errorCode: 'DIRECT_KIOSK_EDIT_FORBIDDEN',
+    errorMessage:
+      'Edição direta dos dados cadastrais do quiosque não é permitida. Envie uma solicitação na aba "Fale Conosco" para aprovação explícita da administração.',
+  });
 }
 
 /**
@@ -1343,6 +1219,147 @@ operationsRouter.put(
   requireOperatorAuth,
   requireKioskOwnerAuth,
   updateKioskProfileHandler
+);
+
+/**
+ * Handlers "Fale Conosco" — Solicitações dos Proprietários de Quiosque à Administração.
+ * Identidade, quiosque e papel vêm exclusivamente de authSession validada no servidor.
+ */
+async function createOwnerSupportRequestHandler(req: Request, res: Response) {
+  try {
+    const authSession = (req as any).operatorSession as OperatorSessionPayload;
+    if (typeof operationsStorage.createKioskSupportRequest !== 'function') {
+      return res.status(501).json({
+        success: false,
+        errorMessage: 'Canal Fale Conosco indisponível no adaptador atual.',
+      });
+    }
+
+    const body = (req.body && typeof req.body === 'object') ? req.body : {};
+    const subject = typeof body.subject === 'string' ? body.subject.trim() : '';
+    const description = typeof body.description === 'string' ? body.description.trim() : '';
+    const requestType =
+      body.requestType === 'alteracao_cadastro' ? 'alteracao_cadastro' : 'geral';
+
+    if (subject.length < 3 || subject.length > 160) {
+      return res.status(400).json({
+        success: false,
+        errorMessage: 'Informe o assunto da solicitação (mínimo 3 e máximo 160 caracteres).',
+      });
+    }
+    if (description.length < 10 || description.length > 4000) {
+      return res.status(400).json({
+        success: false,
+        errorMessage: 'Informe uma descrição detalhada da solicitação (mínimo 10 caracteres).',
+      });
+    }
+
+    const proposedChanges =
+      requestType === 'alteracao_cadastro'
+        ? sanitizeProposedKioskChanges(body.proposedChanges)
+        : null;
+
+    if (requestType === 'alteracao_cadastro' && !proposedChanges) {
+      return res.status(400).json({
+        success: false,
+        errorMessage:
+          'Informe ao menos um campo cadastral válido para a solicitação de alteração.',
+      });
+    }
+
+    const created = await operationsStorage.createKioskSupportRequest({
+      kioskId: authSession.kioskId,
+      ownerOperatorId: authSession.operatorId,
+      ownerName: authSession.name || 'Proprietário',
+      requestType,
+      subject,
+      description,
+      proposedChanges,
+      clientIp: getClientIp(req),
+    });
+
+    return res.status(201).json({
+      success: true,
+      request: created,
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg === 'QUIOSQUE_NAO_ENCONTRADO') {
+      return res.status(404).json({ success: false, errorMessage: 'Quiosque não encontrado.' });
+    }
+    if (msg === 'ASSUNTO_INVALIDO') {
+      return res.status(400).json({
+        success: false,
+        errorMessage: 'Informe o assunto da solicitação (mínimo 3 caracteres).',
+      });
+    }
+    if (msg === 'DESCRICAO_INVALIDA') {
+      return res.status(400).json({
+        success: false,
+        errorMessage: 'Informe uma descrição detalhada (mínimo 10 caracteres).',
+      });
+    }
+    if (msg === 'ALTERACOES_PROPOSTAS_INVALIDAS') {
+      return res.status(400).json({
+        success: false,
+        errorMessage: 'Campos cadastrais propostos inválidos.',
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      errorMessage: 'Erro ao enviar solicitação para a administração.',
+    });
+  }
+}
+
+async function listOwnerSupportRequestsHandler(req: Request, res: Response) {
+  try {
+    const authSession = (req as any).operatorSession as OperatorSessionPayload;
+    if (typeof operationsStorage.listKioskSupportRequestsForKiosk !== 'function') {
+      return res.status(501).json({
+        success: false,
+        errorMessage: 'Canal Fale Conosco indisponível no adaptador atual.',
+      });
+    }
+
+    const requests = await operationsStorage.listKioskSupportRequestsForKiosk(authSession.kioskId);
+    return res.status(200).json({
+      success: true,
+      kioskId: authSession.kioskId,
+      count: requests.length,
+      requests,
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      errorMessage: 'Erro ao carregar solicitações do quiosque.',
+    });
+  }
+}
+
+operationsRouter.post(
+  '/kiosks/me/support-requests',
+  requireOperatorAuth,
+  requireKioskOwnerAuth,
+  createOwnerSupportRequestHandler
+);
+operationsRouter.get(
+  '/kiosks/me/support-requests',
+  requireOperatorAuth,
+  requireKioskOwnerAuth,
+  listOwnerSupportRequestsHandler
+);
+operationsRouter.post(
+  '/kiosks/:kioskId/support-requests',
+  requireOperatorAuth,
+  requireKioskOwnerAuth,
+  createOwnerSupportRequestHandler
+);
+operationsRouter.get(
+  '/kiosks/:kioskId/support-requests',
+  requireOperatorAuth,
+  requireKioskOwnerAuth,
+  listOwnerSupportRequestsHandler
 );
 
 /**

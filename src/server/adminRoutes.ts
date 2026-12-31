@@ -2998,3 +2998,375 @@ adminRouter.get(
     }
   }
 );
+
+// ============================================================================
+// SOLICITAÇÕES DOS QUIOSQUES ("FALE CONOSCO" E ALTERAÇÕES CADASTRAIS)
+// Acesso exclusivo a superadmin, com auditoria completa e aprovação explícita.
+// ============================================================================
+
+const ALLOWED_SUPPORT_REQUEST_STATUSES = new Set([
+  'todos',
+  'pendente',
+  'em_analise',
+  'respondida',
+  'concluida',
+  'recusada',
+]);
+
+adminRouter.get(
+  '/kiosk-requests/unread-count',
+  requirePlatformAdminAuth,
+  requireAdminRole('superadmin'),
+  async (_req: Request, res: Response) => {
+    try {
+      if (typeof operationsStorage.getKioskSupportUnreadCountForAdmin !== 'function') {
+        return res.status(501).json({
+          success: false,
+          errorMessage: 'Armazenamento de solicitações indisponível.',
+        });
+      }
+      const unreadCount = await operationsStorage.getKioskSupportUnreadCountForAdmin();
+      return res.status(200).json({ success: true, unreadCount });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        errorMessage: sanitizeErrorMessage(err, 'Erro ao consultar contador de solicitações.'),
+      });
+    }
+  }
+);
+
+adminRouter.get(
+  '/kiosk-requests',
+  requirePlatformAdminAuth,
+  requireAdminRole('superadmin'),
+  async (req: Request, res: Response) => {
+    try {
+      if (typeof operationsStorage.listAllKioskSupportRequestsForAdmin !== 'function') {
+        return res.status(501).json({
+          success: false,
+          errorMessage: 'Armazenamento de solicitações indisponível.',
+        });
+      }
+      const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim() : 'todos';
+      const status = ALLOWED_SUPPORT_REQUEST_STATUSES.has(rawStatus)
+        ? (rawStatus as any)
+        : 'todos';
+      const kioskId = typeof req.query.kioskId === 'string' ? req.query.kioskId.trim() : undefined;
+      const query = typeof req.query.q === 'string' ? req.query.q.trim() : undefined;
+      const unreadOnly = req.query.unreadOnly === 'true' || req.query.unreadOnly === '1';
+      const limit = req.query.limit ? Number(req.query.limit) : 100;
+
+      const [requests, unreadCount] = await Promise.all([
+        operationsStorage.listAllKioskSupportRequestsForAdmin({
+          status,
+          kioskId: kioskId || undefined,
+          unreadOnly,
+          query: query || undefined,
+          limit,
+        }),
+        typeof operationsStorage.getKioskSupportUnreadCountForAdmin === 'function'
+          ? operationsStorage.getKioskSupportUnreadCountForAdmin()
+          : Promise.resolve(0),
+      ]);
+
+      return res.status(200).json({
+        success: true,
+        count: requests.length,
+        unreadCount,
+        requests,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        errorMessage: sanitizeErrorMessage(err, 'Erro ao listar solicitações dos quiosques.'),
+      });
+    }
+  }
+);
+
+adminRouter.get(
+  '/kiosk-requests/:id',
+  requirePlatformAdminAuth,
+  requireAdminRole('superadmin'),
+  async (req: Request, res: Response) => {
+    try {
+      if (typeof operationsStorage.getKioskSupportRequestById !== 'function') {
+        return res.status(501).json({
+          success: false,
+          errorMessage: 'Armazenamento de solicitações indisponível.',
+        });
+      }
+      const request = await operationsStorage.getKioskSupportRequestById(String(req.params.id || '').trim());
+      if (!request) {
+        return res.status(404).json({
+          success: false,
+          errorMessage: 'Solicitação não encontrada.',
+        });
+      }
+      return res.status(200).json({ success: true, request });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        errorMessage: sanitizeErrorMessage(err, 'Erro ao consultar solicitação.'),
+      });
+    }
+  }
+);
+
+adminRouter.post(
+  '/kiosk-requests/:id/review',
+  requirePlatformAdminAuth,
+  requireAdminRole('superadmin'),
+  async (req: Request, res: Response) => {
+    try {
+      const session = (req as any).adminSession as AdminSessionPayload;
+      if (typeof operationsStorage.markKioskSupportRequestInReview !== 'function') {
+        return res.status(501).json({
+          success: false,
+          errorMessage: 'Operação indisponível no armazenamento atual.',
+        });
+      }
+      const request = await operationsStorage.markKioskSupportRequestInReview({
+        requestId: String(req.params.id || '').trim(),
+        adminId: session.adminId,
+        adminName: session.name || 'Superadmin',
+        adminEmail: session.email || 'admin@praiapay.local',
+        ipAddress: getClientIp(req),
+      });
+      const unreadCount =
+        typeof operationsStorage.getKioskSupportUnreadCountForAdmin === 'function'
+          ? await operationsStorage.getKioskSupportUnreadCountForAdmin()
+          : 0;
+      return res.status(200).json({ success: true, request, unreadCount });
+    } catch (err: any) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'SOLICITACAO_NAO_ENCONTRADA') {
+        return res.status(404).json({ success: false, errorMessage: 'Solicitação não encontrada.' });
+      }
+      return res.status(400).json({
+        success: false,
+        errorMessage: sanitizeErrorMessage(err, 'Erro ao marcar solicitação em análise.'),
+      });
+    }
+  }
+);
+
+adminRouter.post(
+  '/kiosk-requests/:id/reply',
+  requirePlatformAdminAuth,
+  requireAdminRole('superadmin'),
+  async (req: Request, res: Response) => {
+    try {
+      const session = (req as any).adminSession as AdminSessionPayload;
+      if (typeof operationsStorage.replyKioskSupportRequest !== 'function') {
+        return res.status(501).json({
+          success: false,
+          errorMessage: 'Operação indisponível no armazenamento atual.',
+        });
+      }
+      const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+      const markStatus = req.body?.markStatus === 'concluida' ? 'concluida' : 'respondida';
+      if (message.length < 3) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Escreva uma resposta com pelo menos 3 caracteres.',
+        });
+      }
+
+      const request = await operationsStorage.replyKioskSupportRequest({
+        requestId: String(req.params.id || '').trim(),
+        message,
+        markStatus,
+        adminId: session.adminId,
+        adminName: session.name || 'Superadmin',
+        adminEmail: session.email || 'admin@praiapay.local',
+        ipAddress: getClientIp(req),
+      });
+      const unreadCount =
+        typeof operationsStorage.getKioskSupportUnreadCountForAdmin === 'function'
+          ? await operationsStorage.getKioskSupportUnreadCountForAdmin()
+          : 0;
+      return res.status(200).json({ success: true, request, unreadCount });
+    } catch (err: any) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'SOLICITACAO_NAO_ENCONTRADA') {
+        return res.status(404).json({ success: false, errorMessage: 'Solicitação não encontrada.' });
+      }
+      if (msg === 'RESPOSTA_OBRIGATORIA') {
+        return res.status(400).json({ success: false, errorMessage: 'A resposta é obrigatória.' });
+      }
+      return res.status(400).json({
+        success: false,
+        errorMessage: sanitizeErrorMessage(err, 'Erro ao enviar resposta ao proprietário.'),
+      });
+    }
+  }
+);
+
+adminRouter.post(
+  '/kiosk-requests/:id/complete',
+  requirePlatformAdminAuth,
+  requireAdminRole('superadmin'),
+  async (req: Request, res: Response) => {
+    try {
+      const session = (req as any).adminSession as AdminSessionPayload;
+      if (typeof operationsStorage.completeKioskSupportRequest !== 'function') {
+        return res.status(501).json({
+          success: false,
+          errorMessage: 'Operação indisponível no armazenamento atual.',
+        });
+      }
+      const note = typeof req.body?.note === 'string' ? req.body.note.trim() : undefined;
+      const request = await operationsStorage.completeKioskSupportRequest({
+        requestId: String(req.params.id || '').trim(),
+        note,
+        adminId: session.adminId,
+        adminName: session.name || 'Superadmin',
+        adminEmail: session.email || 'admin@praiapay.local',
+        ipAddress: getClientIp(req),
+      });
+      const unreadCount =
+        typeof operationsStorage.getKioskSupportUnreadCountForAdmin === 'function'
+          ? await operationsStorage.getKioskSupportUnreadCountForAdmin()
+          : 0;
+      return res.status(200).json({ success: true, request, unreadCount });
+    } catch (err: any) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'SOLICITACAO_NAO_ENCONTRADA') {
+        return res.status(404).json({ success: false, errorMessage: 'Solicitação não encontrada.' });
+      }
+      return res.status(400).json({
+        success: false,
+        errorMessage: sanitizeErrorMessage(err, 'Erro ao concluir solicitação.'),
+      });
+    }
+  }
+);
+
+adminRouter.post(
+  '/kiosk-requests/:id/reject',
+  requirePlatformAdminAuth,
+  requireAdminRole('superadmin'),
+  async (req: Request, res: Response) => {
+    try {
+      const session = (req as any).adminSession as AdminSessionPayload;
+      if (typeof operationsStorage.rejectKioskSupportRequest !== 'function') {
+        return res.status(501).json({
+          success: false,
+          errorMessage: 'Operação indisponível no armazenamento atual.',
+        });
+      }
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+      if (reason.length < 5) {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Informe o motivo obrigatório da recusa (mínimo 5 caracteres).',
+        });
+      }
+      const request = await operationsStorage.rejectKioskSupportRequest({
+        requestId: String(req.params.id || '').trim(),
+        reason,
+        adminId: session.adminId,
+        adminName: session.name || 'Superadmin',
+        adminEmail: session.email || 'admin@praiapay.local',
+        ipAddress: getClientIp(req),
+      });
+      const unreadCount =
+        typeof operationsStorage.getKioskSupportUnreadCountForAdmin === 'function'
+          ? await operationsStorage.getKioskSupportUnreadCountForAdmin()
+          : 0;
+      return res.status(200).json({ success: true, request, unreadCount });
+    } catch (err: any) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'SOLICITACAO_NAO_ENCONTRADA') {
+        return res.status(404).json({ success: false, errorMessage: 'Solicitação não encontrada.' });
+      }
+      if (msg === 'MOTIVO_RECUSA_OBRIGATORIO') {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Informe o motivo obrigatório da recusa (mínimo 5 caracteres).',
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        errorMessage: sanitizeErrorMessage(err, 'Erro ao recusar solicitação.'),
+      });
+    }
+  }
+);
+
+adminRouter.post(
+  '/kiosk-requests/:id/approve-change',
+  requirePlatformAdminAuth,
+  requireAdminRole('superadmin'),
+  async (req: Request, res: Response) => {
+    try {
+      const session = (req as any).adminSession as AdminSessionPayload;
+      if (typeof operationsStorage.approveKioskProfileChangeRequest !== 'function') {
+        return res.status(501).json({
+          success: false,
+          errorMessage: 'Aprovação de alteração cadastral indisponível no armazenamento atual.',
+        });
+      }
+      const note = typeof req.body?.note === 'string' ? req.body.note.trim() : undefined;
+      const result = await operationsStorage.approveKioskProfileChangeRequest({
+        requestId: String(req.params.id || '').trim(),
+        note,
+        adminId: session.adminId,
+        adminName: session.name || 'Superadmin',
+        adminEmail: session.email || 'admin@praiapay.local',
+        ipAddress: getClientIp(req),
+      });
+      const unreadCount =
+        typeof operationsStorage.getKioskSupportUnreadCountForAdmin === 'function'
+          ? await operationsStorage.getKioskSupportUnreadCountForAdmin()
+          : 0;
+      return res.status(200).json({
+        success: true,
+        message: 'Alteração cadastral aprovada e aplicada com sucesso.',
+        request: result.request,
+        kiosk: {
+          ...result.kiosk,
+          umbrellas: Array.isArray(result.kiosk.umbrellas)
+            ? result.kiosk.umbrellas.map((u) => sanitizeUmbrellaForHttp(u, { includeDeviceId: false }))
+            : [],
+        },
+        unreadCount,
+      });
+    } catch (err: any) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'SOLICITACAO_NAO_ENCONTRADA') {
+        return res.status(404).json({ success: false, errorMessage: 'Solicitação não encontrada.' });
+      }
+      if (msg === 'QUIOSQUE_NAO_ENCONTRADO') {
+        return res.status(404).json({ success: false, errorMessage: 'Quiosque não encontrado.' });
+      }
+      if (msg === 'SOLICITACAO_NAO_E_ALTERACAO_CADASTRAL') {
+        return res.status(400).json({
+          success: false,
+          errorMessage: 'Esta solicitação não possui alterações cadastrais para aprovação.',
+        });
+      }
+      if (msg === 'SOLICITACAO_JA_APROVADA' || msg === 'SOLICITACAO_ENCERRADA') {
+        return res.status(409).json({
+          success: false,
+          errorMessage: 'Esta solicitação já foi encerrada ou aprovada anteriormente.',
+        });
+      }
+      if (msg.startsWith('DOCUMENTO_INVALIDO:') || msg === 'CEP_INVALIDO' || msg === 'DADOS_CADASTRAIS_OBRIGATORIOS') {
+        return res.status(400).json({
+          success: false,
+          errorMessage: msg.startsWith('DOCUMENTO_INVALIDO:')
+            ? msg.slice('DOCUMENTO_INVALIDO:'.length)
+            : 'Os dados propostos não passaram na validação cadastral.',
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        errorMessage: sanitizeErrorMessage(err, 'Erro ao aprovar alteração cadastral.'),
+      });
+    }
+  }
+);
+

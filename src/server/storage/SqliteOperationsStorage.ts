@@ -32,6 +32,10 @@ import {
 } from '../../data/kiosksData';
 import { getBrazilTimeStr, getBrazilDateStr, getBrazilDisplayDateStr } from '../../utils/brazilTime';
 import { PAIRING_CODE_PREFIX, PAIRING_CODE_SUFFIX_LENGTH, normalizePairingCode } from '../../utils/pairingCode';
+import {
+  ALLOWED_KIOSK_PROFILE_CHANGE_FIELDS,
+  sanitizeProposedKioskChanges,
+} from '../../utils/kioskSupportRequests';
 import type {
   IOperationsStorage,
   PublicKioskProfile,
@@ -133,6 +137,17 @@ import type {
   CustomerRestrictionIdentifierType,
   CustomerRestrictionRecord,
   CustomerSearchResultItem,
+  KioskSupportRequestType,
+  KioskSupportRequestStatus,
+  KioskSupportRequestEventType,
+  KioskSupportActorType,
+  KioskProfileProposedChanges,
+  KioskSupportRequestEventRecord,
+  KioskSupportRequestRecord,
+  CreateKioskSupportRequestParams,
+  ListKioskSupportRequestsAdminFilters,
+  KioskSupportAdminActionParams,
+  ReplyKioskSupportRequestParams,
   CheckCustomerRestrictionParams,
   CheckCustomerRestrictionResult,
   ListCustomerRestrictionsFilters,
@@ -1360,6 +1375,53 @@ export class SqliteOperationsStorage implements IOperationsStorage {
       CREATE INDEX IF NOT EXISTS idx_customer_restrictions_phone_hash ON customer_restrictions (phone_hash);
       CREATE INDEX IF NOT EXISTS idx_customer_restrictions_cpf_hash ON customer_restrictions (cpf_hash);
       CREATE INDEX IF NOT EXISTS idx_customer_restrictions_updated_at ON customer_restrictions (updated_at);
+    `);
+
+    // 15. Tabela de Solicitações dos Quiosques (Fale Conosco e Alterações Cadastrais com Aprovação)
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS kiosk_support_requests (
+        id TEXT PRIMARY KEY,
+        protocol TEXT NOT NULL UNIQUE,
+        kiosk_id TEXT NOT NULL,
+        kiosk_name TEXT NOT NULL,
+        kiosk_code TEXT,
+        owner_operator_id TEXT NOT NULL,
+        owner_name TEXT NOT NULL,
+        request_type TEXT NOT NULL DEFAULT 'geral'
+          CHECK (request_type IN ('geral', 'alteracao_cadastro')),
+        subject TEXT NOT NULL,
+        description TEXT NOT NULL,
+        proposed_changes_json TEXT,
+        previous_snapshot_json TEXT,
+        status TEXT NOT NULL DEFAULT 'pendente'
+          CHECK (status IN ('pendente', 'em_analise', 'respondida', 'concluida', 'recusada')),
+        rejection_reason TEXT,
+        admin_unread INTEGER NOT NULL DEFAULT 1,
+        owner_unread INTEGER NOT NULL DEFAULT 0,
+        last_response_text TEXT,
+        last_response_at INTEGER,
+        last_response_by_name TEXT,
+        approved_by_admin_id TEXT,
+        approved_by_admin_name TEXT,
+        approved_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS kiosk_support_request_events (
+        id TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL REFERENCES kiosk_support_requests(id) ON DELETE CASCADE,
+        actor_type TEXT NOT NULL CHECK (actor_type IN ('proprietario', 'superadmin')),
+        actor_id TEXT NOT NULL,
+        actor_name TEXT NOT NULL,
+        event_type TEXT NOT NULL CHECK (event_type IN ('criada', 'em_analise', 'resposta', 'concluida', 'recusada', 'alteracao_aprovada')),
+        message TEXT,
+        metadata_json TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_kiosk_support_req_kiosk_created ON kiosk_support_requests (kiosk_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_kiosk_support_req_status_unread ON kiosk_support_requests (status, admin_unread, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_kiosk_support_req_updated_at ON kiosk_support_requests (updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_kiosk_support_req_events_req ON kiosk_support_request_events (request_id, created_at ASC);
     `);
 
     try {
@@ -15348,6 +15410,714 @@ export class SqliteOperationsStorage implements IOperationsStorage {
       throw new Error('Falha ao carregar registro financeiro atualizado.');
     }
     return updated;
+  }
+
+  // ============================================================================
+  // SOLICITAÇÕES DOS QUIOSQUES (FALE CONOSCO & ALTERAÇÕES CADASTRAIS)
+  // ============================================================================
+
+  private mapSupportRequestEventRow(row: any): KioskSupportRequestEventRecord {
+    let metadata: Record<string, unknown> | null = null;
+    if (row.metadata_json) {
+      try {
+        metadata = JSON.parse(String(row.metadata_json));
+      } catch {
+        metadata = null;
+      }
+    }
+    return {
+      id: String(row.id),
+      requestId: String(row.request_id),
+      actorType: row.actor_type as KioskSupportActorType,
+      actorId: String(row.actor_id),
+      actorName: String(row.actor_name),
+      eventType: row.event_type as KioskSupportRequestEventType,
+      message: row.message !== null && row.message !== undefined ? String(row.message) : null,
+      metadata,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  private mapSupportRequestRow(
+    row: any,
+    events: KioskSupportRequestEventRecord[]
+  ): KioskSupportRequestRecord {
+    let proposedChanges: KioskProfileProposedChanges | null = null;
+    if (row.proposed_changes_json) {
+      try {
+        proposedChanges = sanitizeProposedKioskChanges(JSON.parse(String(row.proposed_changes_json)));
+      } catch {
+        proposedChanges = null;
+      }
+    }
+    let previousSnapshot: KioskProfileProposedChanges | null = null;
+    if (row.previous_snapshot_json) {
+      try {
+        previousSnapshot = JSON.parse(String(row.previous_snapshot_json));
+      } catch {
+        previousSnapshot = null;
+      }
+    }
+    return {
+      id: String(row.id),
+      protocol: String(row.protocol),
+      kioskId: String(row.kiosk_id),
+      kioskName: String(row.kiosk_name),
+      kioskCode: row.kiosk_code ? String(row.kiosk_code) : null,
+      ownerOperatorId: String(row.owner_operator_id),
+      ownerName: String(row.owner_name),
+      requestType: (row.request_type === 'alteracao_cadastro' ? 'alteracao_cadastro' : 'geral') as KioskSupportRequestType,
+      subject: String(row.subject),
+      description: String(row.description),
+      proposedChanges,
+      previousSnapshot,
+      status: row.status as KioskSupportRequestStatus,
+      rejectionReason: row.rejection_reason ? String(row.rejection_reason) : null,
+      adminUnread: Number(row.admin_unread) === 1,
+      ownerUnread: Number(row.owner_unread) === 1,
+      lastResponseText: row.last_response_text ? String(row.last_response_text) : null,
+      lastResponseAt: row.last_response_at ? Number(row.last_response_at) : null,
+      lastResponseByName: row.last_response_by_name ? String(row.last_response_by_name) : null,
+      approvedByAdminId: row.approved_by_admin_id ? String(row.approved_by_admin_id) : null,
+      approvedByAdminName: row.approved_by_admin_name ? String(row.approved_by_admin_name) : null,
+      approvedAt: row.approved_at ? Number(row.approved_at) : null,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+      events,
+    };
+  }
+
+  private getSupportEventsForRequestIds(requestIds: string[]): Map<string, KioskSupportRequestEventRecord[]> {
+    const map = new Map<string, KioskSupportRequestEventRecord[]>();
+    if (requestIds.length === 0) return map;
+    const placeholders = requestIds.map(() => '?').join(', ');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM kiosk_support_request_events
+         WHERE request_id IN (${placeholders})
+         ORDER BY created_at ASC, rowid ASC`
+      )
+      .all(...requestIds) as any[];
+    for (const row of rows) {
+      const ev = this.mapSupportRequestEventRow(row);
+      const list = map.get(ev.requestId) || [];
+      list.push(ev);
+      map.set(ev.requestId, list);
+    }
+    return map;
+  }
+
+  private appendSupportRequestEventSqlite(params: {
+    requestId: string;
+    actorType: KioskSupportActorType;
+    actorId: string;
+    actorName: string;
+    eventType: KioskSupportRequestEventType;
+    message?: string | null;
+    metadata?: Record<string, unknown> | null;
+    createdAt: number;
+  }): void {
+    const eventId = `ksre_${params.createdAt}_${crypto.randomBytes(4).toString('hex')}`;
+    this.db
+      .prepare(
+        `INSERT INTO kiosk_support_request_events (
+           id, request_id, actor_type, actor_id, actor_name, event_type, message, metadata_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        eventId,
+        params.requestId,
+        params.actorType,
+        params.actorId,
+        params.actorName,
+        params.eventType,
+        params.message ? String(params.message).trim().slice(0, 4000) : null,
+        params.metadata ? JSON.stringify(params.metadata) : null,
+        params.createdAt
+      );
+  }
+
+  async createKioskSupportRequest(
+    params: CreateKioskSupportRequestParams
+  ): Promise<KioskSupportRequestRecord> {
+    const cleanKioskId = String(params.kioskId || '').trim();
+    const subject = String(params.subject || '').trim().slice(0, 160);
+    const description = String(params.description || '').trim().slice(0, 4000);
+    if (!cleanKioskId) {
+      throw new Error('QUIOSQUE_NAO_ENCONTRADO');
+    }
+    if (subject.length < 3) {
+      throw new Error('ASSUNTO_INVALIDO');
+    }
+    if (description.length < 10) {
+      throw new Error('DESCRICAO_INVALIDA');
+    }
+
+    const requestType: KioskSupportRequestType =
+      params.requestType === 'alteracao_cadastro' ? 'alteracao_cadastro' : 'geral';
+    const sanitizedChanges =
+      requestType === 'alteracao_cadastro'
+        ? sanitizeProposedKioskChanges(params.proposedChanges)
+        : null;
+
+    if (requestType === 'alteracao_cadastro' && !sanitizedChanges) {
+      throw new Error('ALTERACOES_PROPOSTAS_INVALIDAS');
+    }
+
+    const now = Date.now();
+    const id = `ksr_${now}_${crypto.randomBytes(4).toString('hex')}`;
+    const protocol = `PP-SOL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+    this.runInTransaction(() => {
+      const kioskRow = this.db
+        .prepare('SELECT id, name, code FROM kiosks WHERE id = ? AND deleted_at IS NULL')
+        .get(cleanKioskId) as any;
+      if (!kioskRow) {
+        throw new Error('QUIOSQUE_NAO_ENCONTRADO');
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO kiosk_support_requests (
+             id, protocol, kiosk_id, kiosk_name, kiosk_code, owner_operator_id, owner_name,
+             request_type, subject, description, proposed_changes_json, previous_snapshot_json,
+             status, rejection_reason, admin_unread, owner_unread,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pendente', NULL, 1, 0, ?, ?)`
+        )
+        .run(
+          id,
+          protocol,
+          String(kioskRow.id),
+          String(kioskRow.name),
+          kioskRow.code ? String(kioskRow.code) : null,
+          String(params.ownerOperatorId),
+          String(params.ownerName || 'Proprietário').slice(0, 128),
+          requestType,
+          subject,
+          description,
+          sanitizedChanges ? JSON.stringify(sanitizedChanges) : null,
+          now,
+          now
+        );
+
+      this.appendSupportRequestEventSqlite({
+        requestId: id,
+        actorType: 'proprietario',
+        actorId: String(params.ownerOperatorId),
+        actorName: String(params.ownerName || 'Proprietário').slice(0, 128),
+        eventType: 'criada',
+        message: description,
+        metadata: sanitizedChanges ? { requestedFields: Object.keys(sanitizedChanges) } : { requestType },
+        createdAt: now,
+      });
+    });
+
+    void this.recordAuditLog({
+      kioskId: cleanKioskId,
+      action: 'kiosk_support_request_created',
+      performedById: params.ownerOperatorId,
+      performedByRole: 'proprietario',
+      clientIp: params.clientIp || undefined,
+      details: JSON.stringify({
+        requestId: id,
+        protocol,
+        requestType,
+        subject,
+        requestedFields: sanitizedChanges ? Object.keys(sanitizedChanges) : [],
+      }),
+    });
+
+    const created = await this.getKioskSupportRequestById(id);
+    if (!created) {
+      throw new Error('Falha ao carregar solicitação criada.');
+    }
+    return created;
+  }
+
+  async listKioskSupportRequestsForKiosk(kioskId: string): Promise<KioskSupportRequestRecord[]> {
+    const cleanKioskId = String(kioskId || '').trim();
+    if (!cleanKioskId) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM kiosk_support_requests
+         WHERE kiosk_id = ?
+         ORDER BY created_at DESC`
+      )
+      .all(cleanKioskId) as any[];
+    const eventsMap = this.getSupportEventsForRequestIds(rows.map((r) => String(r.id)));
+    return rows.map((r) => this.mapSupportRequestRow(r, eventsMap.get(String(r.id)) || []));
+  }
+
+  async listAllKioskSupportRequestsForAdmin(
+    filters?: ListKioskSupportRequestsAdminFilters
+  ): Promise<KioskSupportRequestRecord[]> {
+    const conditions: string[] = [];
+    const values: any[] = [];
+
+    if (filters?.status && filters.status !== 'todos') {
+      conditions.push('status = ?');
+      values.push(filters.status);
+    }
+    if (filters?.kioskId?.trim()) {
+      conditions.push('kiosk_id = ?');
+      values.push(filters.kioskId.trim());
+    }
+    if (filters?.unreadOnly) {
+      conditions.push('admin_unread = 1');
+    }
+    if (filters?.query?.trim()) {
+      const q = `%${filters.query.trim().toLowerCase()}%`;
+      conditions.push(
+        '(LOWER(subject) LIKE ? OR LOWER(description) LIKE ? OR LOWER(kiosk_name) LIKE ? OR LOWER(owner_name) LIKE ? OR LOWER(protocol) LIKE ?)'
+      );
+      values.push(q, q, q, q, q);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const limit = Math.min(Math.max(Number(filters?.limit) || 100, 1), 200);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM kiosk_support_requests
+         ${where}
+         ORDER BY admin_unread DESC, created_at DESC
+         LIMIT ?`
+      )
+      .all(...values, limit) as any[];
+    const eventsMap = this.getSupportEventsForRequestIds(rows.map((r) => String(r.id)));
+    return rows.map((r) => this.mapSupportRequestRow(r, eventsMap.get(String(r.id)) || []));
+  }
+
+  async getKioskSupportRequestById(requestId: string): Promise<KioskSupportRequestRecord | null> {
+    const cleanId = String(requestId || '').trim();
+    if (!cleanId) return null;
+    const row = this.db
+      .prepare('SELECT * FROM kiosk_support_requests WHERE id = ?')
+      .get(cleanId) as any;
+    if (!row) return null;
+    const eventsMap = this.getSupportEventsForRequestIds([cleanId]);
+    return this.mapSupportRequestRow(row, eventsMap.get(cleanId) || []);
+  }
+
+  async getKioskSupportUnreadCountForAdmin(): Promise<number> {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM kiosk_support_requests WHERE admin_unread = 1')
+      .get() as { cnt?: number } | undefined;
+    return Number(row?.cnt || 0);
+  }
+
+  async markKioskSupportRequestInReview(
+    params: KioskSupportAdminActionParams
+  ): Promise<KioskSupportRequestRecord> {
+    const now = Date.now();
+    let prevStatus = '';
+    let kioskId = '';
+    let protocol = '';
+
+    this.runInTransaction(() => {
+      const row = this.db
+        .prepare('SELECT * FROM kiosk_support_requests WHERE id = ?')
+        .get(params.requestId) as any;
+      if (!row) {
+        throw new Error('SOLICITACAO_NAO_ENCONTRADA');
+      }
+      prevStatus = String(row.status);
+      kioskId = String(row.kiosk_id);
+      protocol = String(row.protocol);
+
+      const nextStatus =
+        prevStatus === 'concluida' || prevStatus === 'recusada' ? prevStatus : 'em_analise';
+
+      this.db
+        .prepare(
+          `UPDATE kiosk_support_requests
+           SET status = ?, admin_unread = 0, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(nextStatus, now, params.requestId);
+
+      if (prevStatus !== nextStatus) {
+        this.appendSupportRequestEventSqlite({
+          requestId: params.requestId,
+          actorType: 'superadmin',
+          actorId: params.adminId,
+          actorName: params.adminName,
+          eventType: 'em_analise',
+          message: 'Solicitação colocada em análise pela administração.',
+          metadata: { previousStatus: prevStatus, newStatus: nextStatus },
+          createdAt: now,
+        });
+      }
+    });
+
+    await this.recordAdminAuditLog({
+      adminId: params.adminId,
+      adminName: params.adminName,
+      adminEmail: params.adminEmail,
+      targetType: 'kiosk_support_request',
+      targetId: params.requestId,
+      action: 'kiosk_support_mark_in_review',
+      previousState: { status: prevStatus, kioskId, protocol },
+      newState: { status: prevStatus === 'concluida' || prevStatus === 'recusada' ? prevStatus : 'em_analise', adminUnread: false },
+      justification: `Solicitação ${protocol} aberta/marcada em análise`,
+      ipAddress: params.ipAddress || undefined,
+    });
+
+    const updated = await this.getKioskSupportRequestById(params.requestId);
+    if (!updated) throw new Error('SOLICITACAO_NAO_ENCONTRADA');
+    return updated;
+  }
+
+  async replyKioskSupportRequest(
+    params: ReplyKioskSupportRequestParams
+  ): Promise<KioskSupportRequestRecord> {
+    const cleanMsg = String(params.message || '').trim().slice(0, 4000);
+    if (cleanMsg.length < 3) {
+      throw new Error('RESPOSTA_OBRIGATORIA');
+    }
+
+    const now = Date.now();
+    let prevStatus = '';
+    let nextStatus: KioskSupportRequestStatus = params.markStatus === 'concluida' ? 'concluida' : 'respondida';
+    let kioskId = '';
+    let protocol = '';
+
+    this.runInTransaction(() => {
+      const row = this.db
+        .prepare('SELECT * FROM kiosk_support_requests WHERE id = ?')
+        .get(params.requestId) as any;
+      if (!row) {
+        throw new Error('SOLICITACAO_NAO_ENCONTRADA');
+      }
+      prevStatus = String(row.status);
+      kioskId = String(row.kiosk_id);
+      protocol = String(row.protocol);
+
+      if (prevStatus === 'recusada' && params.markStatus !== 'concluida') {
+        nextStatus = 'recusada';
+      }
+
+      this.db
+        .prepare(
+          `UPDATE kiosk_support_requests
+           SET status = ?,
+               admin_unread = 0,
+               owner_unread = 1,
+               last_response_text = ?,
+               last_response_at = ?,
+               last_response_by_name = ?,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(nextStatus, cleanMsg, now, params.adminName, now, params.requestId);
+
+      this.appendSupportRequestEventSqlite({
+        requestId: params.requestId,
+        actorType: 'superadmin',
+        actorId: params.adminId,
+        actorName: params.adminName,
+        eventType: 'resposta',
+        message: cleanMsg,
+        metadata: { previousStatus: prevStatus, newStatus: nextStatus },
+        createdAt: now,
+      });
+
+      if (nextStatus === 'concluida' && prevStatus !== 'concluida') {
+        this.appendSupportRequestEventSqlite({
+          requestId: params.requestId,
+          actorType: 'superadmin',
+          actorId: params.adminId,
+          actorName: params.adminName,
+          eventType: 'concluida',
+          message: 'Solicitação encerrada como concluída após resposta.',
+          metadata: { previousStatus: prevStatus, newStatus: 'concluida' },
+          createdAt: now + 1,
+        });
+      }
+    });
+
+    await this.recordAdminAuditLog({
+      adminId: params.adminId,
+      adminName: params.adminName,
+      adminEmail: params.adminEmail,
+      targetType: 'kiosk_support_request',
+      targetId: params.requestId,
+      action: 'kiosk_support_reply',
+      previousState: { status: prevStatus, kioskId, protocol },
+      newState: { status: nextStatus, replyLength: cleanMsg.length },
+      justification: cleanMsg.slice(0, 240),
+      ipAddress: params.ipAddress || undefined,
+    });
+
+    const updated = await this.getKioskSupportRequestById(params.requestId);
+    if (!updated) throw new Error('SOLICITACAO_NAO_ENCONTRADA');
+    return updated;
+  }
+
+  async completeKioskSupportRequest(
+    params: KioskSupportAdminActionParams & { note?: string }
+  ): Promise<KioskSupportRequestRecord> {
+    const now = Date.now();
+    const note = params.note ? String(params.note).trim().slice(0, 2000) : '';
+    let prevStatus = '';
+    let kioskId = '';
+    let protocol = '';
+
+    this.runInTransaction(() => {
+      const row = this.db
+        .prepare('SELECT * FROM kiosk_support_requests WHERE id = ?')
+        .get(params.requestId) as any;
+      if (!row) {
+        throw new Error('SOLICITACAO_NAO_ENCONTRADA');
+      }
+      prevStatus = String(row.status);
+      kioskId = String(row.kiosk_id);
+      protocol = String(row.protocol);
+
+      this.db
+        .prepare(
+          `UPDATE kiosk_support_requests
+           SET status = 'concluida',
+               admin_unread = 0,
+               owner_unread = 1,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(now, params.requestId);
+
+      this.appendSupportRequestEventSqlite({
+        requestId: params.requestId,
+        actorType: 'superadmin',
+        actorId: params.adminId,
+        actorName: params.adminName,
+        eventType: 'concluida',
+        message: note || 'Solicitação marcada como concluída.',
+        metadata: { previousStatus: prevStatus, newStatus: 'concluida' },
+        createdAt: now,
+      });
+    });
+
+    await this.recordAdminAuditLog({
+      adminId: params.adminId,
+      adminName: params.adminName,
+      adminEmail: params.adminEmail,
+      targetType: 'kiosk_support_request',
+      targetId: params.requestId,
+      action: 'kiosk_support_complete',
+      previousState: { status: prevStatus, kioskId, protocol },
+      newState: { status: 'concluida' },
+      justification: note || `Solicitação ${protocol} concluída`,
+      ipAddress: params.ipAddress || undefined,
+    });
+
+    const updated = await this.getKioskSupportRequestById(params.requestId);
+    if (!updated) throw new Error('SOLICITACAO_NAO_ENCONTRADA');
+    return updated;
+  }
+
+  async rejectKioskSupportRequest(
+    params: KioskSupportAdminActionParams & { reason: string }
+  ): Promise<KioskSupportRequestRecord> {
+    const cleanReason = String(params.reason || '').trim().slice(0, 2000);
+    if (cleanReason.length < 5) {
+      throw new Error('MOTIVO_RECUSA_OBRIGATORIO');
+    }
+
+    const now = Date.now();
+    let prevStatus = '';
+    let kioskId = '';
+    let protocol = '';
+
+    this.runInTransaction(() => {
+      const row = this.db
+        .prepare('SELECT * FROM kiosk_support_requests WHERE id = ?')
+        .get(params.requestId) as any;
+      if (!row) {
+        throw new Error('SOLICITACAO_NAO_ENCONTRADA');
+      }
+      prevStatus = String(row.status);
+      kioskId = String(row.kiosk_id);
+      protocol = String(row.protocol);
+
+      this.db
+        .prepare(
+          `UPDATE kiosk_support_requests
+           SET status = 'recusada',
+               rejection_reason = ?,
+               admin_unread = 0,
+               owner_unread = 1,
+               last_response_text = ?,
+               last_response_at = ?,
+               last_response_by_name = ?,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(cleanReason, cleanReason, now, params.adminName, now, params.requestId);
+
+      this.appendSupportRequestEventSqlite({
+        requestId: params.requestId,
+        actorType: 'superadmin',
+        actorId: params.adminId,
+        actorName: params.adminName,
+        eventType: 'recusada',
+        message: cleanReason,
+        metadata: { previousStatus: prevStatus, newStatus: 'recusada' },
+        createdAt: now,
+      });
+    });
+
+    await this.recordAdminAuditLog({
+      adminId: params.adminId,
+      adminName: params.adminName,
+      adminEmail: params.adminEmail,
+      targetType: 'kiosk_support_request',
+      targetId: params.requestId,
+      action: 'kiosk_support_reject',
+      previousState: { status: prevStatus, kioskId, protocol },
+      newState: { status: 'recusada', reason: cleanReason },
+      justification: cleanReason,
+      ipAddress: params.ipAddress || undefined,
+    });
+
+    const updated = await this.getKioskSupportRequestById(params.requestId);
+    if (!updated) throw new Error('SOLICITACAO_NAO_ENCONTRADA');
+    return updated;
+  }
+
+  async approveKioskProfileChangeRequest(
+    params: KioskSupportAdminActionParams & { note?: string }
+  ): Promise<{ request: KioskSupportRequestRecord; kiosk: KioskProfile }> {
+    const reqRecord = await this.getKioskSupportRequestById(params.requestId);
+    if (!reqRecord) {
+      throw new Error('SOLICITACAO_NAO_ENCONTRADA');
+    }
+    if (reqRecord.requestType !== 'alteracao_cadastro' || !reqRecord.proposedChanges) {
+      throw new Error('SOLICITACAO_NAO_E_ALTERACAO_CADASTRAL');
+    }
+    if (reqRecord.approvedAt) {
+      throw new Error('SOLICITACAO_JA_APROVADA');
+    }
+    if (reqRecord.status === 'recusada' || reqRecord.status === 'concluida') {
+      throw new Error('SOLICITACAO_ENCERRADA');
+    }
+
+    const currentKiosk = await this.getKiosk(reqRecord.kioskId);
+    if (!currentKiosk) {
+      throw new Error('QUIOSQUE_NAO_ENCONTRADO');
+    }
+
+    const previousSnapshot: KioskProfileProposedChanges = {};
+    for (const field of ALLOWED_KIOSK_PROFILE_CHANGE_FIELDS) {
+      const currentVal = (currentKiosk as any)[field];
+      if (currentVal !== undefined && currentVal !== null) {
+        previousSnapshot[field] = String(currentVal);
+      }
+    }
+
+    const changes = reqRecord.proposedChanges;
+    const mergedPayload = {
+      kioskId: currentKiosk.id,
+      name: changes.name ?? currentKiosk.name,
+      legalName: changes.legalName ?? currentKiosk.legalName ?? currentKiosk.name,
+      documentType: ((changes.documentType ?? currentKiosk.documentType) === 'CPF' ? 'CPF' : 'CNPJ') as 'CPF' | 'CNPJ',
+      documentNumber: changes.documentNumber ?? currentKiosk.documentNumber ?? '',
+      beach: changes.beach ?? currentKiosk.beach,
+      cep: changes.cep ?? currentKiosk.cep,
+      street: changes.street ?? currentKiosk.street,
+      number: changes.number ?? currentKiosk.number,
+      neighborhood: changes.neighborhood ?? currentKiosk.neighborhood,
+      complement: changes.complement ?? currentKiosk.complement,
+      referencePoint: changes.referencePoint ?? currentKiosk.referencePoint,
+      address: changes.address ?? currentKiosk.address,
+      city: changes.city ?? currentKiosk.city,
+      state: changes.state ?? currentKiosk.state,
+      phone: changes.phone ?? currentKiosk.phone ?? '',
+      whatsapp: changes.whatsapp ?? currentKiosk.whatsapp,
+      email: changes.email ?? currentKiosk.email ?? '',
+      managerName: changes.managerName ?? currentKiosk.managerName ?? '',
+      performedByOperatorId: `superadmin:${params.adminId}`,
+      performedByRole: 'superadmin',
+      clientIp: params.ipAddress || undefined,
+    };
+
+    const updatedKiosk = await this.updateKioskProfile(mergedPayload);
+    const now = Date.now();
+    const note = params.note ? String(params.note).trim().slice(0, 2000) : '';
+
+    this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `UPDATE kiosk_support_requests
+           SET status = 'concluida',
+               previous_snapshot_json = ?,
+               approved_by_admin_id = ?,
+               approved_by_admin_name = ?,
+               approved_at = ?,
+               admin_unread = 0,
+               owner_unread = 1,
+               last_response_text = ?,
+               last_response_at = ?,
+               last_response_by_name = ?,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          JSON.stringify(previousSnapshot),
+          params.adminId,
+          params.adminName,
+          now,
+          note || 'Alteração cadastral aprovada e aplicada ao quiosque.',
+          now,
+          params.adminName,
+          now,
+          params.requestId
+        );
+
+      this.appendSupportRequestEventSqlite({
+        requestId: params.requestId,
+        actorType: 'superadmin',
+        actorId: params.adminId,
+        actorName: params.adminName,
+        eventType: 'alteracao_aprovada',
+        message: note || 'Alteração cadastral aprovada explicitamente pelo superadmin e aplicada.',
+        metadata: {
+          requestedByOperatorId: reqRecord.ownerOperatorId,
+          requestedByName: reqRecord.ownerName,
+          changedFields: Object.keys(changes),
+          previousSnapshot,
+          appliedChanges: changes,
+        },
+        createdAt: now,
+      });
+    });
+
+    await this.recordAdminAuditLog({
+      adminId: params.adminId,
+      adminName: params.adminName,
+      adminEmail: params.adminEmail,
+      targetType: 'kiosk_support_request',
+      targetId: params.requestId,
+      action: 'kiosk_profile_change_approved',
+      previousState: {
+        kioskId: reqRecord.kioskId,
+        protocol: reqRecord.protocol,
+        requestedBy: reqRecord.ownerName,
+        status: reqRecord.status,
+        changedFields: Object.keys(changes),
+      },
+      newState: {
+        status: 'concluida',
+        approvedByAdminId: params.adminId,
+        approvedByAdminName: params.adminName,
+        approvedAt: now,
+      },
+      justification: note || `Aprovação explícita da solicitação cadastral ${reqRecord.protocol}`,
+      ipAddress: params.ipAddress || undefined,
+    });
+
+    const refreshed = await this.getKioskSupportRequestById(params.requestId);
+    if (!refreshed) throw new Error('SOLICITACAO_NAO_ENCONTRADA');
+    return { request: refreshed, kiosk: updatedKiosk };
   }
 
   async close(): Promise<void> {

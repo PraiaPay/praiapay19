@@ -30,6 +30,25 @@ import {
   FinancialReportSummary,
   FinancialTransactionEntry,
 } from '../../data/kiosksData';
+import type {
+  KioskSupportRequestType,
+  KioskSupportRequestStatus,
+  KioskSupportRequestEventType,
+  KioskSupportActorType,
+  KioskProfileProposedChanges,
+  KioskSupportRequestEventRecord,
+  KioskSupportRequestRecord,
+} from '../../utils/kioskSupportRequests';
+
+export type {
+  KioskSupportRequestType,
+  KioskSupportRequestStatus,
+  KioskSupportRequestEventType,
+  KioskSupportActorType,
+  KioskProfileProposedChanges,
+  KioskSupportRequestEventRecord,
+  KioskSupportRequestRecord,
+};
 
 export interface PublicKioskProfile {
   id: string;
@@ -718,7 +737,7 @@ export interface AdminAuditLogRecord {
   adminId: string;
   adminName: string;
   adminEmail: string;
-  targetType: 'kiosk' | 'onboarding_request' | 'admin_user' | 'system_setting' | 'billing_cycle' | 'customer';
+  targetType: 'kiosk' | 'onboarding_request' | 'admin_user' | 'system_setting' | 'billing_cycle' | 'customer' | 'kiosk_support_request';
   targetId: string;
   action: string;
   previousState?: string | null;
@@ -733,7 +752,7 @@ export interface CreateAdminAuditLogParams {
   adminId: string;
   adminName: string;
   adminEmail: string;
-  targetType: 'kiosk' | 'onboarding_request' | 'admin_user' | 'system_setting' | 'billing_cycle' | 'customer';
+  targetType: 'kiosk' | 'onboarding_request' | 'admin_user' | 'system_setting' | 'billing_cycle' | 'customer' | 'kiosk_support_request';
   targetId: string;
   action: string;
   previousState?: any;
@@ -1126,6 +1145,21 @@ export interface IOperationsStorage {
   searchCustomersForAdmin?(query: string): Promise<CustomerSearchResultItem[]>;
   listCustomerRestrictions?(filters?: ListCustomerRestrictionsFilters): Promise<CustomerRestrictionRecord[]>;
   applyCustomerRestrictionAtomic?(params: ApplyCustomerRestrictionParams): Promise<ApplyCustomerRestrictionResult>;
+
+  // Solicitações dos Quiosques ("Fale Conosco" e Alterações Cadastrais com Aprovação)
+  createKioskSupportRequest?(params: CreateKioskSupportRequestParams): Promise<KioskSupportRequestRecord>;
+  listKioskSupportRequestsForKiosk?(kioskId: string): Promise<KioskSupportRequestRecord[]>;
+  listAllKioskSupportRequestsForAdmin?(filters?: ListKioskSupportRequestsAdminFilters): Promise<KioskSupportRequestRecord[]>;
+  getKioskSupportRequestById?(requestId: string): Promise<KioskSupportRequestRecord | null>;
+  getKioskSupportUnreadCountForAdmin?(): Promise<number>;
+  markKioskSupportRequestInReview?(params: KioskSupportAdminActionParams): Promise<KioskSupportRequestRecord>;
+  replyKioskSupportRequest?(params: ReplyKioskSupportRequestParams): Promise<KioskSupportRequestRecord>;
+  completeKioskSupportRequest?(params: KioskSupportAdminActionParams & { note?: string }): Promise<KioskSupportRequestRecord>;
+  rejectKioskSupportRequest?(params: KioskSupportAdminActionParams & { reason: string }): Promise<KioskSupportRequestRecord>;
+  approveKioskProfileChangeRequest?(params: KioskSupportAdminActionParams & { note?: string }): Promise<{
+    request: KioskSupportRequestRecord;
+    kiosk: KioskProfile;
+  }>;
 }
 
 export interface CreateAttendantCallParams {
@@ -1692,3 +1726,36 @@ export interface ApplyCustomerRestrictionResult {
   newStates: Array<{ identifierType: CustomerRestrictionIdentifierType; identifierMasked: string; status: CustomerRestrictionStatus }>;
   auditLogId: string;
 }
+
+export interface CreateKioskSupportRequestParams {
+  kioskId: string;
+  ownerOperatorId: string;
+  ownerName: string;
+  requestType?: KioskSupportRequestType;
+  subject: string;
+  description: string;
+  proposedChanges?: KioskProfileProposedChanges | null;
+  clientIp?: string | null;
+}
+
+export interface ListKioskSupportRequestsAdminFilters {
+  status?: KioskSupportRequestStatus | 'todos';
+  kioskId?: string;
+  unreadOnly?: boolean;
+  query?: string;
+  limit?: number;
+}
+
+export interface KioskSupportAdminActionParams {
+  requestId: string;
+  adminId: string;
+  adminName: string;
+  adminEmail: string;
+  ipAddress?: string | null;
+}
+
+export interface ReplyKioskSupportRequestParams extends KioskSupportAdminActionParams {
+  message: string;
+  markStatus?: 'respondida' | 'concluida';
+}
+

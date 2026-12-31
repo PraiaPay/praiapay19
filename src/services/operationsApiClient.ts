@@ -3026,6 +3026,87 @@ export class OperationsApiClient {
     };
   }
 
+  async submitSupportRequest(
+    kioskId: string,
+    payload: {
+      subject: string;
+      description: string;
+      requestType?: 'geral' | 'alteracao_cadastro';
+      proposedChanges?: Record<string, string>;
+    }
+  ): Promise<ApiResult<import('../utils/kioskSupportRequests').KioskSupportRequestRecord>> {
+    const token = this.getOperatorToken(kioskId);
+    if (!token) {
+      return {
+        success: false,
+        statusCode: 401,
+        errorMessage: 'Acesso exclusivo ao proprietário do quiosque',
+      };
+    }
+
+    const res = await this.request<{
+      success: boolean;
+      request: import('../utils/kioskSupportRequests').KioskSupportRequestRecord;
+    }>('/kiosks/me/support-requests', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (!res.success || !res.data?.request) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao enviar solicitação.',
+        statusCode: res.statusCode,
+      };
+    }
+
+    return {
+      success: true,
+      statusCode: res.statusCode,
+      data: res.data.request,
+    };
+  }
+
+  async listSupportRequests(
+    kioskId: string
+  ): Promise<ApiResult<import('../utils/kioskSupportRequests').KioskSupportRequestRecord[]>> {
+    const token = this.getOperatorToken(kioskId);
+    if (!token) {
+      return {
+        success: false,
+        statusCode: 401,
+        errorMessage: 'Acesso exclusivo ao proprietário do quiosque',
+      };
+    }
+
+    const res = await this.request<{
+      success: boolean;
+      requests: import('../utils/kioskSupportRequests').KioskSupportRequestRecord[];
+    }>('/kiosks/me/support-requests', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+
+    if (!res.success || !Array.isArray(res.data?.requests)) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Falha ao carregar solicitações do quiosque.',
+        statusCode: res.statusCode,
+      };
+    }
+
+    return {
+      success: true,
+      statusCode: res.statusCode,
+      data: res.data.requests,
+    };
+  }
+
   async checkKioskSettingsAccess(kioskId: string): Promise<
     ApiResult<{
       authorized: boolean;

@@ -1402,6 +1402,130 @@ export class AdminApiClient {
       { method: 'GET' }
     );
   }
+
+  // ==========================================================================
+  // 7. SOLICITAÇÕES DOS QUIOSQUES (EXCLUSIVO SUPERADMIN)
+  // ==========================================================================
+
+  public async getKioskRequestsUnreadCount(): Promise<AdminApiResult<{ unreadCount: number }>> {
+    return this.request<{ unreadCount: number }>('/kiosk-requests/unread-count', {
+      method: 'GET',
+    });
+  }
+
+  public async getKioskRequests(filters?: {
+    status?: import('../utils/kioskSupportRequests').KioskSupportRequestStatus | 'todos';
+    kioskId?: string;
+    query?: string;
+    unreadOnly?: boolean;
+    limit?: number;
+  }): Promise<
+    AdminApiResult<{
+      count: number;
+      unreadCount: number;
+      requests: import('../utils/kioskSupportRequests').KioskSupportRequestRecord[];
+    }>
+  > {
+    const params = new URLSearchParams();
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.kioskId?.trim()) params.set('kioskId', filters.kioskId.trim());
+    if (filters?.query?.trim()) params.set('q', filters.query.trim());
+    if (filters?.unreadOnly) params.set('unreadOnly', 'true');
+    if (filters?.limit !== undefined) params.set('limit', String(filters.limit));
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return this.request(`/kiosk-requests${qs}`, { method: 'GET' });
+  }
+
+  public async getKioskRequestById(
+    requestId: string
+  ): Promise<
+    AdminApiResult<{
+      request: import('../utils/kioskSupportRequests').KioskSupportRequestRecord;
+    }>
+  > {
+    return this.request(`/kiosk-requests/${encodeURIComponent(requestId)}`, {
+      method: 'GET',
+    });
+  }
+
+  public async markKioskRequestInReview(
+    requestId: string
+  ): Promise<
+    AdminApiResult<{
+      request: import('../utils/kioskSupportRequests').KioskSupportRequestRecord;
+      unreadCount: number;
+    }>
+  > {
+    return this.request(`/kiosk-requests/${encodeURIComponent(requestId)}/review`, {
+      method: 'POST',
+      body: {},
+    });
+  }
+
+  public async replyKioskRequest(
+    requestId: string,
+    payload: { message: string; markStatus?: 'respondida' | 'concluida' }
+  ): Promise<
+    AdminApiResult<{
+      request: import('../utils/kioskSupportRequests').KioskSupportRequestRecord;
+      unreadCount: number;
+    }>
+  > {
+    return this.request(`/kiosk-requests/${encodeURIComponent(requestId)}/reply`, {
+      method: 'POST',
+      body: {
+        message: payload.message.trim(),
+        markStatus: payload.markStatus || 'respondida',
+      },
+    });
+  }
+
+  public async completeKioskRequest(
+    requestId: string,
+    note?: string
+  ): Promise<
+    AdminApiResult<{
+      request: import('../utils/kioskSupportRequests').KioskSupportRequestRecord;
+      unreadCount: number;
+    }>
+  > {
+    return this.request(`/kiosk-requests/${encodeURIComponent(requestId)}/complete`, {
+      method: 'POST',
+      body: { note: note?.trim() || undefined },
+    });
+  }
+
+  public async rejectKioskRequest(
+    requestId: string,
+    reason: string
+  ): Promise<
+    AdminApiResult<{
+      request: import('../utils/kioskSupportRequests').KioskSupportRequestRecord;
+      unreadCount: number;
+    }>
+  > {
+    return this.request(`/kiosk-requests/${encodeURIComponent(requestId)}/reject`, {
+      method: 'POST',
+      body: { reason: reason.trim() },
+    });
+  }
+
+  public async approveKioskProfileChange(
+    requestId: string,
+    note?: string
+  ): Promise<
+    AdminApiResult<{
+      message: string;
+      request: import('../utils/kioskSupportRequests').KioskSupportRequestRecord;
+      kiosk: KioskProfile;
+      unreadCount: number;
+    }>
+  > {
+    return this.request(`/kiosk-requests/${encodeURIComponent(requestId)}/approve-change`, {
+      method: 'POST',
+      body: { note: note?.trim() || undefined },
+    });
+  }
 }
 
 export const adminApiClient = new AdminApiClient();

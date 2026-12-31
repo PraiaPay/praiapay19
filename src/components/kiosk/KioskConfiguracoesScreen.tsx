@@ -14,14 +14,15 @@ import {
   QrCode,
   Lock,
   Wallet,
+  MessageSquare,
 } from 'lucide-react';
 import { KioskProfile, MenuItem } from '../../data/kiosksData';
 import { KioskMenuManagementScreen } from '../KioskMenuManagementScreen';
 import { KioskUmbrellasConfigScreen } from '../KioskUmbrellasConfigScreen';
-import { KioskRegistrationScreen } from '../KioskRegistrationScreen';
 import { KioskStaffManagementScreen } from './KioskStaffManagementScreen';
 import { KioskQrCodesManagementScreen } from './KioskQrCodesManagementScreen';
 import { KioskFinanceiroScreen } from './KioskFinanceiroScreen';
+import { KioskFaleConoscoScreen } from './KioskFaleConoscoScreen';
 
 import type { UpdateKioskProfilePayload } from '../../services/operationsApiClient';
 
@@ -45,7 +46,7 @@ interface KioskConfiguracoesScreenProps {
   currentRole?: string | null;
 }
 
-type ConfigSubScreen = 'menu' | 'financeiro' | 'cardapio' | 'guardasois' | 'qr_codes' | 'cadastro' | 'atendentes';
+type ConfigSubScreen = 'menu' | 'financeiro' | 'cardapio' | 'guardasois' | 'qr_codes' | 'atendentes' | 'fale_conosco';
 
 export const KioskConfiguracoesScreen: React.FC<KioskConfiguracoesScreenProps> = ({
   kiosks,
@@ -217,7 +218,7 @@ export const KioskConfiguracoesScreen: React.FC<KioskConfiguracoesScreenProps> =
     );
   }
 
-  if (subScreen === 'cadastro') {
+  if (subScreen === 'fale_conosco') {
     return (
       <div className="w-full h-full flex flex-col justify-between overflow-hidden bg-slate-50">
         <div className="p-3 bg-white border-b border-slate-200 flex items-center justify-between shrink-0">
@@ -229,16 +230,12 @@ export const KioskConfiguracoesScreen: React.FC<KioskConfiguracoesScreenProps> =
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>Configurações</span>
           </button>
-          <span className="text-xs font-black text-slate-900">Cadastro do Quiosque</span>
+          <span className="text-xs font-black text-slate-900">Fale Conosco</span>
           <div className="w-12" />
         </div>
         <div className="flex-1 overflow-y-auto no-scrollbar p-3">
-          <KioskRegistrationScreen
+          <KioskFaleConoscoScreen
             activeKiosk={activeKiosk}
-            onUpdateKiosk={onUpdateKiosk}
-            onSaveKioskProfile={onSaveKioskProfile}
-            onUpdateTotalUmbrellas={onUpdateTotalUmbrellas}
-            onRegisterNewKiosk={onRegisterNewKiosk}
             onOpenAccessModal={onOpenAccessModal}
           />
         </div>
@@ -402,25 +399,21 @@ export const KioskConfiguracoesScreen: React.FC<KioskConfiguracoesScreenProps> =
           <ChevronRight className="w-4 h-4 text-slate-400" />
         </button>
 
-        {/* Item 3: Cadastro & Contrato */}
+        {/* Item 3: Fale Conosco (Canal com a Administração) */}
         <button
           type="button"
-          onClick={() => setSubScreen('cadastro')}
-          className="p-3 bg-white hover:bg-slate-100 rounded-2xl border border-slate-200 flex items-center justify-between shadow-2xs active:scale-[0.98] transition-all cursor-pointer text-left"
+          data-testid="config-fale-conosco-btn"
+          onClick={() => setSubScreen('fale_conosco')}
+          className="p-3 bg-white hover:bg-sky-50/70 rounded-2xl border border-sky-200 flex items-center justify-between shadow-2xs active:scale-[0.98] transition-all cursor-pointer text-left shrink-0"
         >
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center font-bold">
-              <Building2 className="w-4 h-4" />
+            <div className="w-9 h-9 rounded-xl bg-sky-100 text-sky-800 flex items-center justify-center font-bold">
+              <MessageSquare className="w-4 h-4" />
             </div>
             <div>
-              <div className="flex items-center gap-1.5">
-                <h3 className="text-xs font-bold text-slate-900">Editar Quiosque Atual</h3>
-                <span className="text-[9px] px-1.5 py-0.2 bg-emerald-100 text-emerald-800 font-bold rounded-full">
-                  Ativo
-                </span>
-              </div>
+              <h3 className="text-xs font-bold text-slate-900">Fale Conosco</h3>
               <p className="text-[10px] text-slate-500">
-                CNPJ, endereço, dados bancários e contrato de 2%
+                Solicitações, suporte e pedidos de alteração cadastral
               </p>
             </div>
           </div>

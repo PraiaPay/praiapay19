@@ -2,12 +2,11 @@
  * PRAIAPAY — Suíte de Testes: Persistência da Edição Cadastral do Quiosque
  *
  * Executa exclusivamente em bancos temporários isolados (SQLite temporário + PGlite temporário):
- * 1. Segurança & RBAC (401 sem token, 403 atendente, 403 supervisor, 403 outro quiosque, 200 proprietário/gerente).
- * 2. Validação cadastral (CPF/CNPJ Módulo 11, CEP, e-mail, campos obrigatórios) e rejeição (400) sem alterar o banco.
- * 3. Proteção comercial/financeira: tentativas de adulterar comissão, modelo de monetização, status ou cobrança são ignoradas.
- * 4. Persistência integral e leitura posterior (SQLite + PostgreSQL/PGlite), mantendo quantidade de guarda-sóis pelo fluxo existente.
- * 5. Auditoria LGPD: registra `update_kiosk_profile` em `attendant_audit_log` sem expor e-mail, telefone ou CPF/CNPJ em texto puro.
- * 6. Contrato Frontend: `OperationsApiClient.updateKioskProfile`, preservação de dados em falha de API e renderização limpa sem mocks.
+ * 1. Segurança & RBAC (401 sem token, 403 atendente, 403 supervisor, 403 outro quiosque, 403 edição direta pelo proprietário).
+ * 2. Bloqueio de edição direta via API (PATCH/PUT /api/kiosks/:kioskId) sem alteração do banco e com auditoria.
+ * 3. Proteção comercial/financeira e persistência no storage (SQLite + PostgreSQL/PGlite), usada exclusivamente pela aprovação explícita do superadmin.
+ * 4. Auditoria LGPD: registra `update_kiosk_profile` em `attendant_audit_log` sem expor e-mail, telefone ou CPF/CNPJ em texto puro.
+ * 5. Contrato Frontend: `OperationsApiClient.updateKioskProfile` propaga o bloqueio 403 sem simular sucesso.
  */
 
 import './helpers/isolatedTestDb.js';
@@ -314,7 +313,7 @@ async function runTests() {
     });
     assert.equal(crossRes.status, 403, 'Operador de outro quiosque não pode editar cadastro');
 
-    const badDocRes = await fetch(`${apiBase}/kiosks/${kioskId}`, {
+    const ownerBlockedDocRes = await fetch(`${apiBase}/kiosks/${kioskId}`, {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -325,15 +324,17 @@ async function runTests() {
         documentNumber: '11.111.111/1111-11',
       }),
     });
-    assert.equal(badDocRes.status, 400, 'CNPJ inválido deve retornar 400');
+    assert.equal(ownerBlockedDocRes.status, 403, 'Edição direta via API deve ser bloqueada com 403');
+    const ownerBlockedDocJson = (await ownerBlockedDocRes.json()) as any;
+    assert.equal(ownerBlockedDocJson.errorCode, 'DIRECT_KIOSK_EDIT_FORBIDDEN');
 
     const beforeBadCheck = await sqliteOperationsStorage.getKiosk(kioskId);
-    assert.equal(beforeBadCheck?.name, 'Quiosque Sol Nascente', 'Falha de validação não pode alterar banco');
+    assert.equal(beforeBadCheck?.name, 'Quiosque Sol Nascente', 'Bloqueio direto não pode alterar banco');
 
     // ------------------------------------------------------------------------
-    // 3. Persistência via Proprietário + Proteção de Campos Comerciais + Auditoria
+    // 3. Bloqueio de edição direta pelo Proprietário + Persistência via storage (aprovação superadmin)
     // ------------------------------------------------------------------------
-    console.log('2. Testando gravação persistente (Proprietário), proteção financeira e auditoria...');
+    console.log('2. Testando bloqueio direto HTTP 403 e persistência transacional via storage...');
 
     const tamperedPayload = {
       ...validUpdatePayload,
@@ -354,64 +355,19 @@ async function runTests() {
       },
       body: JSON.stringify(tamperedPayload),
     });
-    assert.equal(ownerPatchRes.status, 200, 'Proprietário autenticado deve atualizar cadastro com 200');
+    assert.equal(ownerPatchRes.status, 403, 'Proprietário não pode editar cadastro diretamente via PATCH');
     const ownerPatchJson = (await ownerPatchRes.json()) as any;
-    assert.equal(ownerPatchJson.success, true);
-    assert.equal(ownerPatchJson.kiosk.name, 'Quiosque Sol Dourado');
-    assert.equal(ownerPatchJson.kiosk.commissionPercentage, 2, 'Comissão não pode ser alterada pela edição cadastral');
-    assert.equal(ownerPatchJson.kiosk.monetizationModel, 'percentage', 'Modelo comercial deve permanecer intacto');
-    assert.equal(ownerPatchJson.kiosk.status, 'ativo', 'Status do quiosque deve permanecer ativo');
-    assert.equal(ownerPatchJson.kiosk.totalUmbrellas, 5, 'Total de guarda-sóis não deve mudar via endpoint de perfil');
+    assert.equal(ownerPatchJson.errorCode, 'DIRECT_KIOSK_EDIT_FORBIDDEN');
 
-    // Leitura posterior via GET autenticado e via storage
-    const getRes = await fetch(`${apiBase}/kiosks/${kioskId}`, {
-      headers: { Authorization: `Bearer ${ownerToken}` },
-    });
-    assert.equal(getRes.status, 200);
-    const getJson = (await getRes.json()) as any;
-    assert.equal(getJson.kiosk.name, 'Quiosque Sol Dourado');
-    assert.equal(getJson.kiosk.legalName, 'Sol Dourado Gastronomia Ltda');
-    assert.equal(getJson.kiosk.documentNumber, '45.997.418/0001-53');
-    assert.equal(getJson.kiosk.cep, '22620-171');
-    assert.equal(getJson.kiosk.street, 'Av. do Pepê');
-    assert.equal(getJson.kiosk.number, '500');
-    assert.equal(getJson.kiosk.neighborhood, 'Barra da Tijuca');
-    assert.equal(getJson.kiosk.complement, 'Quiosque 05');
-    assert.equal(getJson.kiosk.referencePoint, 'Posto 2');
-    assert.equal(getJson.kiosk.email, 'contato@soldourado.test');
-    assert.equal(getJson.kiosk.whatsapp, '(21) 99123-4567');
-    assert.equal(getJson.kiosk.managerName, 'Carlos Dourado');
-
-    // Auditoria SQLite sem vazamento de PII bruto
-    const sqliteAudits = await sqliteOperationsStorage.getAuditLogs(kioskId, 20);
-    const profileAudit = sqliteAudits.find((a) => a.action === 'update_kiosk_profile');
-    assert.ok(profileAudit, 'Deve registrar action="update_kiosk_profile" na auditoria');
-    assert.equal(profileAudit.operator_id, ownerOp.id);
-    assert.ok(!String(profileAudit.details).includes('contato@soldourado.test'), 'Auditoria não pode vazar e-mail bruto');
-    assert.ok(!String(profileAudit.details).includes('99123-4567'), 'Auditoria não pode vazar WhatsApp bruto');
-    assert.ok(!String(profileAudit.details).includes('45.997.418/0001-53'), 'Auditoria não pode vazar CNPJ bruto');
-    assert.ok(String(profileAudit.details).includes('c***@soldourado.test'), 'Auditoria deve mascarar e-mail');
-
-    // Gerente também pode editar via PUT com CPF válido
     const managerPutRes = await fetch(`${apiBase}/kiosks/${kioskId}`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${managerToken}`,
       },
-      body: JSON.stringify({
-        ...validUpdatePayload,
-        name: 'Barraca do Carlos',
-        legalName: 'Carlos Dourado da Silva',
-        documentType: 'CPF',
-        documentNumber: '52998224725',
-        phone: '',
-        whatsapp: '(21) 99222-3344',
-      }),
+      body: JSON.stringify(validUpdatePayload),
     });
-    assert.equal(managerPutRes.status, 403, 'Gerente não pode editar cadastro do quiosque (exclusivo proprietário)');
-    const managerPutJson = (await managerPutRes.json()) as any;
-    assert.equal(managerPutJson.errorMessage, 'Acesso exclusivo ao proprietário do quiosque');
+    assert.equal(managerPutRes.status, 403, 'Gerente não pode editar cadastro do quiosque');
 
     const ownerPutRes = await fetch(`${apiBase}/kiosks/${kioskId}`, {
       method: 'PUT',
@@ -419,23 +375,38 @@ async function runTests() {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${ownerToken}`,
       },
-      body: JSON.stringify({
-        ...validUpdatePayload,
-        name: 'Barraca do Carlos',
-        legalName: 'Carlos Dourado da Silva',
-        documentType: 'CPF',
-        documentNumber: '52998224725',
-        phone: '',
-        whatsapp: '(21) 99222-3344',
-      }),
+      body: JSON.stringify(validUpdatePayload),
     });
-    assert.equal(ownerPutRes.status, 200, 'Proprietário autenticado deve atualizar cadastro via PUT');
-    const afterPut = await sqliteOperationsStorage.getKiosk(kioskId);
-    assert.equal(afterPut?.name, 'Barraca do Carlos');
-    assert.equal(afterPut?.documentType, 'CPF');
-    assert.equal(afterPut?.documentNumber, '529.982.247-25');
-    assert.equal(afterPut?.phone, '');
-    assert.equal(afterPut?.whatsapp, '(21) 99222-3344');
+    assert.equal(ownerPutRes.status, 403, 'Proprietário não pode editar cadastro diretamente via PUT');
+
+    // Storage-level (acionado exclusivamente pela aprovação explícita do superadmin)
+    await sqliteOperationsStorage.updateKioskProfile({
+      kioskId,
+      ...validUpdatePayload,
+      performedByOperatorId: 'superadmin:test',
+      performedByRole: 'superadmin',
+      clientIp: '127.0.0.1',
+    });
+
+    const getRes = await fetch(`${apiBase}/kiosks/${kioskId}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(getRes.status, 200);
+    const getJson = (await getRes.json()) as any;
+    assert.equal(getJson.kiosk.name, 'Quiosque Sol Dourado');
+    assert.equal(getJson.kiosk.commissionPercentage, 2, 'Comissão não pode ser alterada pela edição cadastral');
+    assert.equal(getJson.kiosk.monetizationModel, 'percentage', 'Modelo comercial deve permanecer intacto');
+    assert.equal(getJson.kiosk.status, 'ativo', 'Status do quiosque deve permanecer ativo');
+    assert.equal(getJson.kiosk.totalUmbrellas, 5, 'Total de guarda-sóis não deve mudar via updateKioskProfile');
+
+    // Auditoria SQLite sem vazamento de PII bruto
+    const sqliteAudits = await sqliteOperationsStorage.getAuditLogs(kioskId, 20);
+    const profileAudit = sqliteAudits.find((a) => a.action === 'update_kiosk_profile');
+    assert.ok(profileAudit, 'Deve registrar action="update_kiosk_profile" na auditoria');
+    assert.ok(!String(profileAudit.details).includes('contato@soldourado.test'), 'Auditoria não pode vazar e-mail bruto');
+    assert.ok(!String(profileAudit.details).includes('99123-4567'), 'Auditoria não pode vazar WhatsApp bruto');
+    assert.ok(!String(profileAudit.details).includes('45.997.418/0001-53'), 'Auditoria não pode vazar CNPJ bruto');
+    assert.ok(String(profileAudit.details).includes('c***@soldourado.test'), 'Auditoria deve mascarar e-mail');
 
     // ------------------------------------------------------------------------
     // 4. PostgreSQL (PGlite): Persistência Transacional, Leitura Posterior e Auditoria
@@ -539,7 +510,7 @@ async function runTests() {
     assert.equal(waiterClientRes.success, false);
     assert.equal(waiterClientRes.statusCode, 403);
 
-    // Sessão de proprietário: persiste e retorna DTO atualizado
+    // Sessão de proprietário também é bloqueada pela política de aprovação explícita (403)
     client.setOperatorToken(kioskId, ownerToken);
     client.setOperatorSessionMeta(kioskId, {
       kioskId,
@@ -550,18 +521,19 @@ async function runTests() {
       mustChangePassword: false,
       mustChangePin: false,
     });
-    const okClientRes = await client.updateKioskProfile(kioskId, {
+    const blockedClientRes = await client.updateKioskProfile(kioskId, {
       ...validUpdatePayload,
       name: 'Quiosque Via Client',
     });
-    assert.equal(okClientRes.success, true);
-    assert.equal(okClientRes.data?.name, 'Quiosque Via Client');
+    assert.equal(blockedClientRes.success, false);
+    assert.equal(blockedClientRes.statusCode, 403);
 
     // UI renderiza dados reais sem fallback mockado nem toggle local de papel
     const regHtml = renderToStaticMarkup(
       React.createElement(KioskRegistrationScreen, {
         activeKiosk: {
-          ...okClientRes.data!,
+          ...createdKiosk,
+          name: 'Quiosque Via Client',
           managerName: 'Gestor Real Teste',
           legalName: '',
         },

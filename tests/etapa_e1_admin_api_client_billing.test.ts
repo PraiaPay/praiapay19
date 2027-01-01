@@ -320,10 +320,12 @@ async function runTests() {
     assert.equal(reactivateRes.statusCode, 200);
     assert.equal(reactivateRes.data?.newOperationalStatus, 'ativo');
 
-    // 11. exportKioskBillingJson retorna overview completo + filename
+    // 11. exportKioskBillingJson retorna overview completo + filename (inclui data efetiva de paidAt)
+    const todayBrazilDate = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
+    const exportEndDate = todayBrazilDate >= '2026-11-30' ? todayBrazilDate : '2026-11-30';
     const jsonExportRes = await client.exportKioskBillingJson(kiosk.id, {
       startDate: '2026-11-01',
-      endDate: '2026-11-30',
+      endDate: exportEndDate,
     });
     assert.equal(jsonExportRes.success, true);
     assert.equal(jsonExportRes.statusCode, 200);
@@ -338,7 +340,7 @@ async function runTests() {
     // 12. exportKioskBillingCsv faz parse de Content-Disposition, Content-Type e mantém proteção CSV
     const csvExportRes = await client.exportKioskBillingCsv(kiosk.id, {
       startDate: '2026-11-01',
-      endDate: '2026-11-30',
+      endDate: exportEndDate,
     });
     assert.equal(csvExportRes.success, true);
     assert.equal(csvExportRes.statusCode, 200);

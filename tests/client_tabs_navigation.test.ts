@@ -236,7 +236,14 @@ async function runClientTabsNavigationTests() {
       })
     );
     assert.ok(waitingHtml.includes('Aguardando Aceite'), 'Pedidos deve exibir status Aguardando Aceite');
-    assert.ok(waitingHtml.includes(order1.deliveryPin), 'Pedidos deve exibir PIN de entrega');
+    assert.ok(
+      !waitingHtml.includes(order1.deliveryPin),
+      'Pedidos NÃO deve exibir PIN de entrega em Aguardando Aceite'
+    );
+    assert.ok(
+      waitingHtml.includes('data-testid="order-delivery-pin-pending-notice"'),
+      'Pedidos deve exibir aviso de PIN pendente em Aguardando Aceite'
+    );
 
     const comandaBeforeDeliveryHtml = renderToStaticMarkup(
       React.createElement(MobileAccountSplitLimit, {
@@ -278,6 +285,10 @@ async function runClientTabsNavigationTests() {
       })
     );
     assert.ok(prepHtml.includes('Aceite · Preparando'), 'Pedidos deve refletir status Aceite · Preparando');
+    assert.ok(
+      !prepHtml.includes(order1.deliveryPin),
+      'Pedidos NÃO deve exibir PIN de entrega em Aceite · Preparando'
+    );
     const comandaDuringPrepHtml = renderToStaticMarkup(
       React.createElement(MobileAccountSplitLimit, {
         kiosk: { ...baseKioskProfile, orders: pollPrep.orders },
@@ -314,6 +325,10 @@ async function runClientTabsNavigationTests() {
       })
     );
     assert.ok(readyHtml.includes('Pronto para entrega'), 'Pedidos deve refletir status Pronto para entrega');
+    assert.ok(
+      readyHtml.includes(order1.deliveryPin),
+      'Pedidos deve exibir PIN de entrega em Pronto para entrega'
+    );
     const comandaDuringReadyHtml = renderToStaticMarkup(
       React.createElement(MobileAccountSplitLimit, {
         kiosk: { ...baseKioskProfile, orders: pollReady.orders },

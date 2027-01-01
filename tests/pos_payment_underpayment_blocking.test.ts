@@ -24,13 +24,13 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createIsolatedTempPostgresPool } from './helpers/pglitePool.js';
 import { INITIAL_KIOSKS, type KioskProfile } from '../src/data/kiosksData.js';
+import { POS_UNDERPAYMENT_ERROR_MESSAGE } from '../src/server/utils/financialMath.js';
 
 const testDbFilename = `test_pos_underpayment_${Date.now()}_${Math.floor(Math.random() * 10000)}.sqlite`;
 const testDbPath = path.resolve(process.cwd(), '.data', testDbFilename);
 process.env.OPERATIONS_DB_PATH = testDbPath;
 
-const EXPECTED_ERROR_MESSAGE =
-  'Pagamento inferior ao valor da conta. Regularize a diferença na maquininha para concluir o fechamento.';
+const EXPECTED_ERROR_MESSAGE = POS_UNDERPAYMENT_ERROR_MESSAGE;
 
 /**
  * Harness minimalista e determinístico para exercitar hooks React (useState/useRef)

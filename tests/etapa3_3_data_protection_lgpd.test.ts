@@ -670,7 +670,16 @@ async function runTests() {
 
       const zeroReqAudit = sqliteAuditRows.find((r) => r.action === 'zero_consumption_closing_requested');
       assert(zeroReqAudit, 'Auditoria zero_consumption_closing_requested preservada');
-      assert.equal(zeroReqAudit.operator_id, 'cliente', 'operator_id não contém telefone do cliente');
+      assert.equal(
+        zeroReqAudit.operator_id,
+        phone2Hash,
+        'operator_id usa hash SHA-256 pseudonimizado do telefone'
+      );
+      assert.match(zeroReqAudit.operator_id, /^[a-f0-9]{64}$/, 'operator_id está em formato SHA-256');
+      assert(
+        !zeroReqAudit.operator_id.includes(phone2Digits),
+        'operator_id não contém telefone bruto do cliente'
+      );
       assert(!zeroReqAudit.details.includes(phone2Digits) && !zeroReqAudit.details.includes('João'), 'Detalhes de zero-closing sem telefone/nome');
 
       const pairingCreatedAudit = sqliteAuditRows.find((r) => r.action === 'pairing_ticket_created');

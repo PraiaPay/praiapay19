@@ -685,7 +685,31 @@ async function runEtapa1SecurityTests() {
       'utf-8'
     );
     const appSrc = fs.readFileSync(path.resolve('./src/App.tsx'), 'utf-8');
-    assert.ok(regScreenSrc.includes('submitOnboardingRequest'), 'KioskRegistrationScreen deve usar submitOnboardingRequest');
+    const srcRoot = path.resolve('./src');
+    const collectSrcFiles = (dir: string): string[] => {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      const files: string[] = [];
+      for (const entry of entries) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...collectSrcFiles(fullPath));
+        } else if (entry.isFile() && /\.(ts|tsx)$/.test(entry.name)) {
+          files.push(fullPath);
+        }
+      }
+      return files;
+    };
+    const regScreenFile = path.resolve('./src/components/KioskRegistrationScreen.tsx');
+    const srcImportsLegacyRegScreen = collectSrcFiles(srcRoot).some((filePath) => {
+      if (path.resolve(filePath) === regScreenFile) return false;
+      const content = fs.readFileSync(filePath, 'utf-8');
+      return /KioskRegistrationScreen/.test(content);
+    });
+    assert.strictEqual(
+      srcImportsLegacyRegScreen,
+      false,
+      'KioskRegistrationScreen legado não deve estar montado em src/'
+    );
     assert.ok(!regScreenSrc.includes('onRegisterNewKiosk(newProfile)'), 'KioskRegistrationScreen não deve acionar criação direta');
     assert.ok(wizardSrc.includes('submitOnboardingRequest'), 'KioskNovoCadastroWizard deve usar submitOnboardingRequest');
     assert.ok(!wizardSrc.includes('Importar cardápio praiano'), 'Wizard mantém remoção legada');

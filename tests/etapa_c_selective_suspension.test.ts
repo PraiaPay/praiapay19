@@ -941,12 +941,12 @@ async function testSqliteAndHttpEndToEnd() {
         umbrellaNumber: 3,
         qrToken: qrToken3,
         customerName: 'Cliente Reativado',
-        customerPhone: '21999991111',
+        customerPhone: '21999992222',
         securityCode: '5555',
         peopleCount: 1,
         limitMode: 'total',
         spendingLimit: 200,
-        customerPhoneProof: makePhoneProof(3, '21999991111'),
+        customerPhoneProof: makePhoneProof(3, '21999992222'),
       },
     });
     assert.equal(checkinRestored.status, 200);

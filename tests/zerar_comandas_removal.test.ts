@@ -115,10 +115,24 @@ async function runTests() {
     false,
     'App.tsx não pode zerar occupiedUmbrellas localmente'
   );
-  assert.equal(
-    /orders\s*:\s*\[\]/.test(appSrc),
-    false,
-    'App.tsx não pode limpar orders localmente no estado React'
+  const appLines = appSrc.split('\n');
+  const ordersClearLines: number[] = [];
+  for (let i = 0; i < appLines.length; i++) {
+    if (/orders\s*:\s*\[\]/.test(appLines[i])) {
+      const surroundingContext = appLines.slice(Math.max(0, i - 30), i + 10).join('\n');
+      const isAuthCleanupOnly =
+        surroundingContext.includes('res.statusCode === 401') ||
+        surroundingContext.includes('clearOperatorToken') ||
+        surroundingContext.includes('updatedMeta === null');
+      if (!isAuthCleanupOnly) {
+        ordersClearLines.push(i + 1);
+      }
+    }
+  }
+  assert.deepEqual(
+    ordersClearLines,
+    [],
+    `App.tsx não pode limpar orders localmente fora de revogação/401 (linhas: ${ordersClearLines.join(', ')})`
   );
 
   const mockKioskForRender: any = {
@@ -313,7 +327,7 @@ async function runTests() {
     });
     assert.equal(earlyReleaseRes.status, 400, 'Não pode liberar guarda-sol com pedido em aberto');
 
-    // Tentativa de finalizar pagamento com pedido ainda não entregue deve falhar (409)
+    // Tentativa de finalizar pagamento sem solicitação prévia do cliente deve falhar (403 CLIENT_CLOSING_REQUEST_REQUIRED)
     const earlyFinalizeRes = await fetch(`${apiBase}/comandas/finalize`, {
       method: 'POST',
       headers: {
@@ -330,7 +344,13 @@ async function runTests() {
         totalAmount: 45,
       }),
     });
-    assert.equal(earlyFinalizeRes.status, 409, 'Não pode finalizar comanda com pedido em aberto');
+    assert.equal(
+      earlyFinalizeRes.status,
+      403,
+      'Não pode finalizar comanda sem solicitação prévia do cliente'
+    );
+    const earlyFinalizeJson = (await earlyFinalizeRes.json()) as any;
+    assert.equal(earlyFinalizeJson.errorCode, 'CLIENT_CLOSING_REQUEST_REQUIRED');
 
     // Avançar pedido até entrega com PIN válido
     await sqliteOperationsStorage.updateOrderStatus({

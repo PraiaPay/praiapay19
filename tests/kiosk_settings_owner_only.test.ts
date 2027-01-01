@@ -275,7 +275,7 @@ async function run() {
       { method: 'PATCH', path: `/kiosks/${kioskAId}/umbrellas/total`, body: { totalUmbrellas: 10 } },
     ];
 
-    // 1. Proprietário autenticado acessa todas as APIs de configurações
+    // 1. Proprietário autenticado acessa APIs de configurações permitidas e é bloqueado em edição direta (PATCH/PUT)
     for (const ep of settingsEndpoints) {
       const res = await fetch(`${apiBase}${ep.path}`, {
         method: ep.method,
@@ -286,8 +286,20 @@ async function run() {
         ...(ep.body ? { body: JSON.stringify(ep.body) } : {}),
       });
       const json = (await res.json()) as any;
-      assert.equal(res.status, 200, `[${label}] Proprietário deveria acessar ${ep.method} ${ep.path} (recebeu ${res.status}): ${JSON.stringify(json)}`);
-      assert.equal(json.success, true);
+      const isDirectProfileEdit =
+        (ep.method === 'PATCH' || ep.method === 'PUT') && ep.path === `/kiosks/${kioskAId}`;
+      if (isDirectProfileEdit) {
+        assert.equal(
+          res.status,
+          403,
+          `[${label}] Edição direta ${ep.method} ${ep.path} deve ser bloqueada com 403 (recebeu ${res.status}): ${JSON.stringify(json)}`
+        );
+        assert.equal(json.success, false);
+        assert.equal(json.errorCode, 'DIRECT_KIOSK_EDIT_FORBIDDEN');
+      } else {
+        assert.equal(res.status, 200, `[${label}] Proprietário deveria acessar ${ep.method} ${ep.path} (recebeu ${res.status}): ${JSON.stringify(json)}`);
+        assert.equal(json.success, true);
+      }
     }
 
     // 2. Atendente recebe HTTP 403 com mensagem obrigatória em todas as APIs de configurações
@@ -390,9 +402,10 @@ async function run() {
     });
     assert.equal(qrMgrRes.status, 200, `[${label}] Gerente deve continuar acessando /qr-token`);
 
-    // Confirma que dados/configurações reais foram preservados e não alterados por tentativas 403
+    // Confirma que dados/configurações reais foram preservados e não alterados por tentativas 403 (incluindo bloqueio de edição direta)
     const kioskAfter = await storage.getKiosk(kioskAId);
-    assert.equal(kioskAfter?.name, validProfilePayload.name);
+    assert.equal(kioskAfter?.name, `Quiosque A (${label})`);
+    assert.notEqual(kioskAfter?.name, validProfilePayload.name);
     assert.equal(kioskAfter?.totalUmbrellas, 10);
     assert.equal(kioskAfter?.commissionPercentage, 2);
 

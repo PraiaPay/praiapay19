@@ -298,9 +298,70 @@ async function runEtapa4Tests() {
   console.log('✅ SUCESSO: Teste 9 passou!\n');
 
   // --------------------------------------------------------------------------
-  // TESTE 10: Atendente consegue realizar fechamento de comanda
+  // TESTE 10: Atendente consegue realizar fechamento de comanda após solicitação legítima do cliente
   // --------------------------------------------------------------------------
-  console.log('10. Testando: Atendente consegue realizar fechamento de comanda...');
+  console.log('10. Testando: Atendente consegue realizar fechamento de comanda após solicitação do cliente...');
+  // Garante entrega válida do segundo pedido antes do fechamento (sem pedidos em aberto)
+  const deliverOrder2Res = await fetch(`${baseUrl}/orders/${order2.id}/deliver`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${attendantToken}`,
+    },
+    body: JSON.stringify({
+      kioskId,
+      pin: order2.deliveryPin,
+    }),
+  });
+  assert.equal(deliverOrder2Res.status, 200, 'Entrega do segundo pedido com PIN válido deve retornar HTTP 200');
+
+  // Sem solicitação prévia do cliente, o fechamento pelo atendente continua bloqueado (403)
+  const blockedFinalizeRes = await fetch(`${baseUrl}/comandas/finalize`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${attendantToken}`,
+    },
+    body: JSON.stringify({
+      kioskId,
+      umbrellaNumber: umbrellaNum,
+      paymentEntries: [{ modality: 'debito', amount: Number(menuItem.price) * 2 }],
+      posAmountReceived: Number(menuItem.price) * 2,
+      posDifference: 0,
+    }),
+  });
+  assert.equal(blockedFinalizeRes.status, 403, 'Fechamento sem solicitação prévia do cliente deve retornar HTTP 403');
+  const blockedFinalizeJson = await blockedFinalizeRes.json();
+  assert.equal(blockedFinalizeJson.errorCode, 'CLIENT_CLOSING_REQUEST_REQUIRED');
+
+  // Registra solicitação legítima de fechamento originada da sessão autenticada do cliente
+  const activeUmb10 = await sqliteOperationsStorage.getUmbrella(kioskId, umbrellaNum);
+  assert(activeUmb10, 'Guarda-sol ativo deve existir para solicitar fechamento');
+  const clientPhoneHash =
+    (activeUmb10 as any).phoneHash ||
+    (await import('node:crypto')).createHash('sha256').update('21988887777').digest('hex');
+  const comandaToken10 = sessionService.createComandaToken({
+    kioskId,
+    umbrellaNumber: umbrellaNum,
+    phoneHash: clientPhoneHash,
+    activeSaleId: activeUmb10.activeSaleId || undefined,
+  });
+  const reqCloseRes10 = await fetch(`${baseUrl}/comandas/request-closing`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${comandaToken10}`,
+    },
+    body: JSON.stringify({
+      kioskId,
+      umbrellaNumber: umbrellaNum,
+      peopleCount: 2,
+      tipIncluded: false,
+      paymentMethod: 'card_100',
+    }),
+  });
+  assert.equal(reqCloseRes10.status, 200, 'Solicitação legítima de fechamento pelo cliente deve retornar HTTP 200');
+
   const res10 = await fetch(`${baseUrl}/comandas/finalize`, {
     method: 'POST',
     headers: {
